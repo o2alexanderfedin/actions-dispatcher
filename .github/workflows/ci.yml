@@ -6,21 +6,27 @@ on:
 permissions:
   contents: read
 jobs:
-  check:
+  dispatcher:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup show active-toolchain
-      - run: cargo fmt --check
-      - run: cargo clippy --locked -- -D warnings
-      - run: cargo test --locked
-      - run: cargo build --locked --release
-  images:
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked -p actions-dispatcher --all-targets -- -D warnings
+      - run: cargo test --locked -p actions-dispatcher
+      - run: cargo build --locked --release -p actions-dispatcher
+  macos-app:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --locked -p actions-dispatcher-app --all-targets -- -D warnings
+      - run: macos/build-app.sh
+  scripts:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: bash -n images/build.sh
       - run: bash -n images/rust/dind-entry.sh
+      - run: bash -n macos/build-app.sh
