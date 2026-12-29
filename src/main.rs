@@ -1,0 +1,360 @@
+//! First-come, first-served GitHub Actions dispatcher.
+//!
+//! It serves the repositories (private and public, not archived) of the
+//! configured owners whose workflows name the configured label, for example
+//! `runs-on: [self-hosted, my-box]`. For each waiting job, oldest first, it
+//! starts one just-in-time (JIT) runner of that repository. The runner runs in
+//! a fresh Linux container, takes one job, and ends; the container is then
+//! removed. A job of a pull request from a fork is never taken. At most
+//! `max_jobs` runners exist at the same time. A web UI and Prometheus metrics
+//! show what it does.
+
+mod config;
+mod github;
+mod runner;
+mod state;
+mod web;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    process::ExitCode,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use chrono::Utc;
+use tokio::signal::unix::{SignalKind, signal};
+
+use crate::{config::Config, runner::Runner, state::State};
+
+pub type Shared = Arc<Mutex<State>>;
+
+fn log(state: &Shared, error: bool, text: impl Into<String>) {
+    state.lock().unwrap().log(error, text);
+}
+
+const USAGE: &str = "usage: actions-dispatcher [--config PATH]
+
+Runs GitHub Actions jobs that ask for the configured label, each in a fresh
+container. The config defaults to $XDG_CONFIG_HOME/actions-dispatcher/config.toml
+(or ~/.config/...). See config.example.toml.";
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let mut path = config::default_path();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--config" | "-c" => match args.next() {
+                Some(p) => path = PathBuf::from(p),
+                None => return usage_error("--config needs a path"),
+            },
+            "--version" | "-V" => {
+                println!("actions-dispatcher {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other => return usage_error(&format!("unknown argument {other}")),
+        }
+    }
+    let cfg = match Config::load(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("actions-dispatcher: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(cfg.runs_dir()) {
+        eprintln!("actions-dispatcher: {}: {e}", cfg.runs_dir().display());
+        return ExitCode::FAILURE;
+    }
+    let state: Shared = Arc::new(Mutex::new(State::new(cfg.clone())));
+    let listener = match tokio::net::TcpListener::bind(&cfg.listen).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("actions-dispatcher: listen on {}: {e}", cfg.listen);
+            return ExitCode::FAILURE;
+        }
+    };
+    tokio::spawn(web::serve(listener, state.clone()));
+
+    let stopping = Arc::new(AtomicBool::new(false));
+    for kind in [SignalKind::terminate(), SignalKind::interrupt()] {
+        let (stopping, mut sig) = (stopping.clone(), signal(kind).expect("signal handler"));
+        tokio::spawn(async move {
+            sig.recv().await;
+            stopping.store(true, Ordering::SeqCst);
+        });
+    }
+
+    run(cfg, state, stopping).await;
+    ExitCode::SUCCESS
+}
+
+fn usage_error(msg: &str) -> ExitCode {
+    eprintln!("actions-dispatcher: {msg}\n\n{USAGE}");
+    ExitCode::from(2)
+}
+
+async fn run(cfg: Config, state: Shared, stopping: Arc<AtomicBool>) {
+    let left = runner::remove_leftovers().await;
+    if left > 0 {
+        log(
+            &state,
+            false,
+            format!("removed {left} container(s) of an earlier run"),
+        );
+    }
+    // Refresh the plain image in the background: a pull can take minutes.
+    let (image, pulled) = (cfg.image.clone(), state.clone());
+    tokio::spawn(async move {
+        let pull = tokio::process::Command::new("docker")
+            .args(["pull", "-q", &image])
+            .output()
+            .await;
+        match pull {
+            Ok(o) if o.status.success() => log(&pulled, false, format!("pulled {image}")),
+            _ => log(&pulled, true, format!("docker pull {image} failed")),
+        }
+    });
+    log(
+        &state,
+        false,
+        format!(
+            "dispatcher up: max {} jobs, poll {} s, label {}, web http://{}",
+            cfg.max_jobs, cfg.poll_s, cfg.label, cfg.listen
+        ),
+    );
+
+    let mut runners: Vec<Runner> = Vec::new();
+    let mut discovery = Discovery::default();
+    let mut rate_checked: Option<Instant> = None;
+
+    while !stopping.load(Ordering::SeqCst) {
+        let pass = Instant::now();
+        discovery.pass(&cfg, &state).await;
+        reap(&cfg, &state, &mut runners).await;
+        if runners.len() < cfg.max_jobs && !discovery.repos.is_empty() {
+            start(&cfg, &state, &mut runners, &discovery.repos).await;
+        } else {
+            state.lock().unwrap().queued.clear();
+        }
+        if rate_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            rate_checked = Some(Instant::now());
+            if let Ok(r) = github::rate_limit().await {
+                state.lock().unwrap().rate_limit = Some(r);
+            }
+        }
+        {
+            let mut s = state.lock().unwrap();
+            s.runners = runners.iter().map(|r| r.view.clone()).collect();
+            s.counters.passes += 1;
+            s.last_pass = Some(Utc::now());
+            s.last_pass_ms = pass.elapsed().as_millis() as u64;
+        }
+        // Wake at once when a runner ends or a stop comes.
+        for _ in 0..cfg.poll_s {
+            if stopping.load(Ordering::SeqCst) || runners.iter_mut().any(|r| r.exited().is_some()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    state.lock().unwrap().stopping = true;
+    log(&state, false, "dispatcher stops; ends its runners");
+    for mut r in runners {
+        r.stop().await;
+        state
+            .lock()
+            .unwrap()
+            .finish(r.view.clone(), "stopped".into());
+    }
+}
+
+/// Which repositories name the label. A workflow change is a push: the
+/// workflows of a repository are read again only when its push time changed,
+/// and, as a safety net, a few more repositories per pass in turn, so each one
+/// is read again about once per `discover_s`.
+#[derive(Default)]
+struct Discovery {
+    repos: BTreeSet<String>,
+    pushed: BTreeMap<String, String>,
+    turn: usize,
+}
+
+impl Discovery {
+    async fn pass(&mut self, cfg: &Config, state: &Shared) {
+        let listed = match github::list_repos(cfg).await {
+            Ok(l) => l,
+            Err(e) => {
+                state.lock().unwrap().counters.github_errors += 1;
+                return log(state, true, format!("list repositories: {e}"));
+            }
+        };
+        let mut changed: Vec<&String> = listed
+            .iter()
+            .filter(|(n, t)| self.pushed.get(*n) != Some(t))
+            .map(|(n, _)| n)
+            .collect();
+        let order: Vec<&String> = listed.keys().collect();
+        let per_pass = (order.len() as u64 * cfg.poll_s)
+            .div_ceil(cfg.discover_s.max(1))
+            .max(1);
+        for _ in 0..per_pass {
+            self.turn = (self.turn + 1) % order.len();
+            if !changed.contains(&order[self.turn]) {
+                changed.push(order[self.turn]);
+            }
+        }
+        let mut new: BTreeSet<String> = self
+            .repos
+            .iter()
+            .filter(|r| listed.contains_key(*r))
+            .cloned()
+            .collect();
+        for name in changed {
+            match github::uses_label(name, &cfg.label).await {
+                Ok(true) => drop(new.insert(name.clone())),
+                Ok(false) => drop(new.remove(name)),
+                Err(e) => {
+                    state.lock().unwrap().counters.github_errors += 1;
+                    log(state, true, format!("discover {name}: {e}"));
+                    continue;
+                }
+            }
+            self.pushed.insert(name.clone(), listed[name].clone());
+        }
+        if new != self.repos {
+            let names: Vec<&str> = new.iter().map(String::as_str).collect();
+            log(
+                state,
+                false,
+                format!(
+                    "repositories: {}",
+                    if names.is_empty() {
+                        "none".into()
+                    } else {
+                        names.join(", ")
+                    }
+                ),
+            );
+            self.repos = new;
+        }
+        let mut s = state.lock().unwrap();
+        s.repos_listed = listed.len();
+        s.repos = self.repos.iter().cloned().collect();
+    }
+}
+
+/// Ends runners whose container exited, and stops those that got no job in time.
+async fn reap(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>) {
+    let mut keep = Vec::new();
+    for mut r in runners.drain(..) {
+        r.refresh_job();
+        if let Some(code) = r.exited() {
+            log(
+                state,
+                code != 0,
+                format!("end {} (exit {code})", r.view.name),
+            );
+            let mut s = state.lock().unwrap();
+            if code == 0 {
+                s.counters.ok += 1
+            } else {
+                s.counters.failed += 1
+            }
+            let result = if code == 0 {
+                "ok".into()
+            } else {
+                format!("failed (exit {code})")
+            };
+            s.finish(r.view.clone(), result);
+        } else if r.view.job.is_none()
+            && (Utc::now() - r.view.started).num_seconds() as u64 > cfg.idle_limit_s
+        {
+            log(
+                state,
+                false,
+                format!(
+                    "idle {}: no job in {} s, stop",
+                    r.view.name, cfg.idle_limit_s
+                ),
+            );
+            r.stop().await;
+            let mut s = state.lock().unwrap();
+            s.counters.idle_stopped += 1;
+            s.finish(r.view.clone(), "idle".into());
+        } else {
+            keep.push(r);
+        }
+    }
+    *runners = keep;
+    runner::prune_logs(cfg);
+}
+
+/// Starts a runner for each waiting job, oldest first, while slots are free.
+async fn start(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>, repos: &BTreeSet<String>) {
+    let mut waiting = Vec::new();
+    for repo in repos {
+        match github::waiting_jobs(cfg, repo).await {
+            Ok(jobs) => waiting.extend(jobs),
+            Err(e) => {
+                state.lock().unwrap().counters.github_errors += 1;
+                log(state, true, format!("poll {repo}: {e}"));
+            }
+        }
+    }
+    waiting.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    state.lock().unwrap().queued = waiting.clone();
+
+    // A started runner that has no job yet will take one waiting job of its repository and kind.
+    let mut idle: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for r in runners.iter().filter(|r| r.view.job.is_none()) {
+        *idle
+            .entry((r.view.repo.clone(), r.view.kind.clone()))
+            .or_default() += 1;
+    }
+    for job in waiting {
+        if runners.len() >= cfg.max_jobs {
+            break;
+        }
+        if let Some(n) = idle
+            .get_mut(&(job.repo.clone(), job.kind.clone()))
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            continue;
+        }
+        let used: BTreeSet<usize> = runners.iter().map(|r| r.view.slot).collect();
+        let slot = (0..cfg.max_jobs)
+            .find(|i| !used.contains(i))
+            .unwrap_or_default();
+        match Runner::start(cfg, &job.repo, slot, &job.kind).await {
+            Ok(r) => {
+                let v = &r.view;
+                log(
+                    state,
+                    false,
+                    format!(
+                        "start {} (runner id {}, image {}, cache group {}) for {}",
+                        v.name, v.runner_id, v.image, v.cache_group, job.name
+                    ),
+                );
+                state.lock().unwrap().counters.started += 1;
+                runners.push(r);
+            }
+            Err(e) => {
+                state.lock().unwrap().counters.start_errors += 1;
+                log(state, true, format!("start for {}: {e}", job.repo));
+            }
+        }
+    }
+}

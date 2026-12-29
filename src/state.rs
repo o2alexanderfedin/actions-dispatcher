@@ -1,0 +1,270 @@
+//! What the dispatcher is doing, shared with the web UI and the metrics.
+
+use std::collections::VecDeque;
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+
+use crate::{config::Config, github::QueuedJob, github::RateLimit};
+
+const EVENTS: usize = 500;
+const FINISHED: usize = 200;
+
+#[derive(Clone, Serialize)]
+pub struct RunnerView {
+    pub name: String,
+    pub repo: String,
+    pub kind: String,
+    pub slot: usize,
+    pub image: String,
+    pub cache_group: String,
+    pub runner_id: u64,
+    pub started: DateTime<Utc>,
+    /// The job it runs, once the runner took one.
+    pub job: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Finished {
+    #[serde(flatten)]
+    pub runner: RunnerView,
+    pub ended: DateTime<Utc>,
+    /// "ok", "failed (exit N)", "idle" (stopped: no job came) or "stopped".
+    pub result: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Event {
+    pub at: DateTime<Utc>,
+    pub error: bool,
+    pub text: String,
+}
+
+#[derive(Clone, Default, Serialize)]
+pub struct Counters {
+    pub started: u64,
+    pub ok: u64,
+    pub failed: u64,
+    pub idle_stopped: u64,
+    pub start_errors: u64,
+    pub github_errors: u64,
+    pub passes: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct State {
+    pub config: Config,
+    pub up_since: DateTime<Utc>,
+    /// Repositories listed for the owners, and those whose workflows name the label.
+    pub repos_listed: usize,
+    pub repos: Vec<String>,
+    pub queued: Vec<QueuedJob>,
+    pub runners: Vec<RunnerView>,
+    pub finished: VecDeque<Finished>,
+    pub events: VecDeque<Event>,
+    pub counters: Counters,
+    pub last_pass: Option<DateTime<Utc>>,
+    pub last_pass_ms: u64,
+    pub rate_limit: Option<RateLimit>,
+    pub stopping: bool,
+}
+
+impl State {
+    pub fn new(config: Config) -> Self {
+        State {
+            config,
+            up_since: Utc::now(),
+            repos_listed: 0,
+            repos: Vec::new(),
+            queued: Vec::new(),
+            runners: Vec::new(),
+            finished: VecDeque::new(),
+            events: VecDeque::new(),
+            counters: Counters::default(),
+            last_pass: None,
+            last_pass_ms: 0,
+            rate_limit: None,
+            stopping: false,
+        }
+    }
+
+    /// Logs a line (launchd keeps stdout in log/dispatcher.log) and keeps it for the UI.
+    pub fn log(&mut self, error: bool, text: impl Into<String>) {
+        let event = Event {
+            at: Utc::now(),
+            error,
+            text: text.into(),
+        };
+        println!(
+            "{} {}",
+            event
+                .at
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S"),
+            event.text
+        );
+        if self.events.len() == EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
+    pub fn finish(&mut self, runner: RunnerView, result: String) {
+        if self.finished.len() == FINISHED {
+            self.finished.pop_front();
+        }
+        self.finished.push_back(Finished {
+            runner,
+            ended: Utc::now(),
+            result,
+        });
+    }
+
+    /// The state in the Prometheus text format.
+    pub fn metrics(&self) -> String {
+        let busy = self.runners.iter().filter(|r| r.job.is_some()).count();
+        let c = &self.counters;
+        let mut m = String::new();
+        let mut put = |name: &str, kind: &str, help: &str, lines: &[(String, f64)]| {
+            m += &format!("# HELP dispatcher_{name} {help}\n# TYPE dispatcher_{name} {kind}\n");
+            for (labels, v) in lines {
+                m += &format!("dispatcher_{name}{labels} {v}\n");
+            }
+        };
+        let one = |v: f64| [(String::new(), v)];
+        put(
+            "up_seconds",
+            "gauge",
+            "Seconds since the dispatcher started.",
+            &one((chrono::Utc::now() - self.up_since).num_seconds() as f64),
+        );
+        put(
+            "max_jobs",
+            "gauge",
+            "Runners allowed at the same time.",
+            &one(self.config.max_jobs as f64),
+        );
+        put(
+            "runners",
+            "gauge",
+            "Runners that exist now, by state.",
+            &[
+                ("{state=\"busy\"}".into(), busy as f64),
+                (
+                    "{state=\"waiting\"}".into(),
+                    (self.runners.len() - busy) as f64,
+                ),
+            ],
+        );
+        put(
+            "queued_jobs",
+            "gauge",
+            "Queued jobs that ask for the label.",
+            &one(self.queued.len() as f64),
+        );
+        put(
+            "repositories",
+            "gauge",
+            "Repositories whose workflows name the label.",
+            &one(self.repos.len() as f64),
+        );
+        put(
+            "repositories_listed",
+            "gauge",
+            "Not archived repositories of the owners.",
+            &one(self.repos_listed as f64),
+        );
+        put(
+            "runners_started_total",
+            "counter",
+            "Runners started.",
+            &one(c.started as f64),
+        );
+        put(
+            "runners_finished_total",
+            "counter",
+            "Runners that ended, by result.",
+            &[
+                ("{result=\"ok\"}".into(), c.ok as f64),
+                ("{result=\"failed\"}".into(), c.failed as f64),
+                ("{result=\"idle\"}".into(), c.idle_stopped as f64),
+            ],
+        );
+        put(
+            "errors_total",
+            "counter",
+            "Errors, by kind.",
+            &[
+                ("{kind=\"start\"}".into(), c.start_errors as f64),
+                ("{kind=\"github\"}".into(), c.github_errors as f64),
+            ],
+        );
+        put(
+            "passes_total",
+            "counter",
+            "Passes of the main loop.",
+            &one(c.passes as f64),
+        );
+        put(
+            "last_pass_seconds",
+            "gauge",
+            "Duration of the last pass.",
+            &one(self.last_pass_ms as f64 / 1000.0),
+        );
+        if let Some(r) = &self.rate_limit {
+            put(
+                "github_rate_remaining",
+                "gauge",
+                "REST calls left in this hour.",
+                &one(r.remaining as f64),
+            );
+            put(
+                "github_rate_limit",
+                "gauge",
+                "REST calls allowed per hour.",
+                &one(r.limit as f64),
+            );
+        }
+        m
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_count_busy_and_waiting_runners() {
+        let cfg: Config = toml::from_str("owners = [\"a\"]\nlabel = \"x\"\nmax_jobs = 3").unwrap();
+        let mut s = State::new(cfg);
+        let runner = |job: Option<&str>| RunnerView {
+            name: "x-r-1".into(),
+            repo: "a/r".into(),
+            kind: String::new(),
+            slot: 0,
+            image: "i".into(),
+            cache_group: "-".into(),
+            runner_id: 1,
+            started: Utc::now(),
+            job: job.map(String::from),
+        };
+        s.runners = vec![runner(Some("build")), runner(None)];
+        s.counters.failed = 2;
+        let m = s.metrics();
+        assert!(m.contains("dispatcher_max_jobs 3\n"));
+        assert!(m.contains("dispatcher_runners{state=\"busy\"} 1\n"));
+        assert!(m.contains("dispatcher_runners{state=\"waiting\"} 1\n"));
+        assert!(m.contains("dispatcher_runners_finished_total{result=\"failed\"} 2\n"));
+    }
+
+    #[test]
+    fn events_keep_only_the_newest() {
+        let cfg: Config = toml::from_str("owners = [\"a\"]\nlabel = \"x\"").unwrap();
+        let mut s = State::new(cfg);
+        for i in 0..EVENTS + 5 {
+            s.log(false, format!("e{i}"));
+        }
+        assert_eq!(s.events.len(), EVENTS);
+        assert_eq!(s.events.front().unwrap().text, "e5");
+    }
+}
