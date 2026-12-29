@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>actions-dispatcher</title>
+<style>
+  :root { --bg:#fff; --fg:#1f2328; --muted:#656d76; --line:#d0d7de; --card:#f6f8fa; --ok:#1a7f37; --bad:#cf222e; --busy:#0969da; --warn:#9a6700; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0d1117; --fg:#e6edf3; --muted:#8d96a0; --line:#30363d; --card:#161b22; --ok:#3fb950; --bad:#f85149; --busy:#4493f8; --warn:#d29922; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:14px 20px; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:baseline; flex-wrap:wrap; }
+  header h1 { font-size:18px; margin:0; }
+  .muted { color:var(--muted); }
+  main { padding:16px 20px; display:grid; gap:18px; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px; }
+  .tile { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .tile .v { font-size:22px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .tile .k { color:var(--muted); font-size:12px; }
+  h2 { font-size:15px; margin:0 0 6px; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-weight:600; color:var(--muted); font-size:12px; }
+  td.mono, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
+  .pill { display:inline-block; padding:0 7px; border-radius:10px; font-size:12px; border:1px solid currentColor; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); } .busy { color:var(--busy); } .warn { color:var(--warn); }
+  .empty { color:var(--muted); font-style:italic; }
+  a { color:var(--busy); }
+  button.link { background:none; border:none; color:var(--busy); cursor:pointer; padding:0; font:inherit; }
+  #events { max-height:320px; overflow:auto; }
+  dialog { width:min(1100px, 95vw); height:80vh; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--fg); padding:0; }
+  dialog header { justify-content:space-between; }
+  dialog pre { margin:0; padding:12px 16px; height:calc(80vh - 56px); overflow:auto; font-size:12px; white-space:pre-wrap; }
+  .cols { display:grid; grid-template-columns: 1fr 1fr; gap:18px; }
+  @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>actions-dispatcher</h1>
+  <span class="muted" id="sub"></span>
+  <span class="muted" id="fresh"></span>
+</header>
+<main>
+  <section class="tiles" id="tiles"></section>
+  <section><h2>Runners</h2><div id="runners"></div></section>
+  <section><h2>Queued jobs</h2><div id="queued"></div></section>
+  <section><h2>Finished</h2><div id="finished"></div></section>
+  <section class="cols">
+    <div><h2>Events</h2><div id="events"></div></div>
+    <div><h2>Repositories</h2><div id="repos"></div></div>
+  </section>
+</main>
+<dialog id="logbox">
+  <header><strong id="logname" class="mono"></strong><button class="link" id="logclose">close</button></header>
+  <pre id="logtext"></pre>
+</dialog>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) { if (k === "class") e.className = v; else if (k === "on") e.onclick = v; else e.setAttribute(k, v); }
+  for (const k of kids) e.append(k instanceof Node ? k : document.createTextNode(k ?? ""));
+  return e;
+}
+function ago(t) {
+  if (!t) return "";
+  let s = Math.max(0, Math.round((Date.now() - new Date(t)) / 1000));
+  if (s < 60) return s + " s";
+  if (s < 3600) return Math.floor(s / 60) + " min " + (s % 60) + " s";
+  if (s < 86400) return Math.floor(s / 3600) + " h " + Math.floor(s % 3600 / 60) + " min";
+  return Math.floor(s / 86400) + " d " + Math.floor(s % 86400 / 3600) + " h";
+}
+function time(t) { return t ? new Date(t).toLocaleTimeString() : ""; }
+function table(head, rows, empty) {
+  if (!rows.length) return el("div", { class: "empty" }, empty);
+  return el("table", {}, el("thead", {}, el("tr", {}, ...head.map(h => el("th", {}, h)))),
+    el("tbody", {}, ...rows.map(r => el("tr", {}, ...r.map(c => c instanceof Node ? el("td", {}, c) : el("td", {}, String(c)))))));
+}
+function tile(k, v, cls = "") { return el("div", { class: "tile" }, el("div", { class: "v " + cls }, String(v)), el("div", { class: "k" }, k)); }
+function logLink(name) { return el("button", { class: "link mono", on: () => openLog(name) }, name); }
+function result(r) { return el("span", { class: "pill " + (r === "ok" ? "ok" : r === "idle" || r === "stopped" ? "warn" : "bad") }, r); }
+
+let logTimer = null;
+async function openLog(name) {
+  $("logname").textContent = name;
+  const load = async () => {
+    const pre = $("logtext"), atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+    const r = await fetch("/api/runs/" + encodeURIComponent(name) + "/log");
+    pre.textContent = r.ok ? await r.text() : "(no log)";
+    if (atEnd) pre.scrollTop = pre.scrollHeight;
+  };
+  $("logtext").textContent = "";
+  $("logbox").showModal();
+  await load();
+  $("logtext").scrollTop = $("logtext").scrollHeight;
+  logTimer = setInterval(load, 2000);
+}
+$("logclose").onclick = () => $("logbox").close();
+$("logbox").addEventListener("close", () => clearInterval(logTimer));
+
+function render(s) {
+  const c = s.config, busy = s.runners.filter(r => r.job).length;
+  $("sub").textContent = `label ${c.label} · owners ${c.owners.join(", ")} · up ${ago(s.up_since)}` + (s.stopping ? " · stopping" : "");
+  $("fresh").textContent = s.last_pass ? `last pass ${time(s.last_pass)} (${(s.last_pass_ms / 1000).toFixed(1)} s)` : "first pass running";
+  const rl = s.rate_limit;
+  $("tiles").replaceChildren(
+    tile("runners (busy / max)", `${busy} / ${c.max_jobs}`, busy ? "busy" : ""),
+    tile("waiting for a job", s.runners.length - busy),
+    tile("queued jobs", s.queued.length, s.queued.length ? "warn" : ""),
+    tile("repositories (label / listed)", `${s.repos.length} / ${s.repos_listed}`),
+    tile("runners started", s.counters.started),
+    tile("ok / failed / idle", `${s.counters.ok} / ${s.counters.failed} / ${s.counters.idle_stopped}`, s.counters.failed ? "bad" : ""),
+    tile("errors (start / GitHub)", `${s.counters.start_errors} / ${s.counters.github_errors}`, s.counters.start_errors + s.counters.github_errors ? "bad" : ""),
+    tile("GitHub calls left", rl ? `${rl.remaining} / ${rl.limit}` : "?", rl && rl.remaining < rl.limit / 10 ? "bad" : ""),
+  );
+  $("runners").replaceChildren(table(["slot", "runner", "repository", "kind", "job", "age", "cache group"],
+    s.runners.map(r => [r.slot, logLink(r.name), r.repo, r.kind || "plain",
+      r.job ? el("span", { class: "busy" }, r.job) : el("span", { class: "muted" }, "waiting for a job"), ago(r.started), el("span", { class: "mono" }, r.cache_group)]),
+    "No runner now."));
+  $("queued").replaceChildren(table(["since", "repository", "job", "kind"],
+    s.queued.map(j => [ago(j.created_at), j.repo, j.url ? el("a", { href: j.url, target: "_blank", rel: "noreferrer" }, j.name) : j.name, j.kind || "plain"]),
+    "No queued job."));
+  $("finished").replaceChildren(table(["ended", "runner", "repository", "kind", "job", "took", "result"],
+    s.finished.slice().reverse().slice(0, 50).map(f => [time(f.ended), logLink(f.name), f.repo, f.kind || "plain", f.job || "",
+      ago(new Date(Date.now() - (new Date(f.ended) - new Date(f.started)))), result(f.result)]),
+    "Nothing finished since the start."));
+  $("events").replaceChildren(table(["time", "event"],
+    s.events.slice().reverse().map(e => [time(e.at), el("span", { class: e.error ? "bad mono" : "mono" }, e.text)]), "No event."));
+  $("repos").replaceChildren(table(["repository"], s.repos.map(r => [el("a", { href: "https://github.com/" + r + "/actions", target: "_blank", rel: "noreferrer" }, r)]),
+    "No repository names the label yet."));
+}
+
+async function tick() {
+  try {
+    const r = await fetch("/api/state");
+    if (r.ok) render(await r.json());
+    else $("fresh").textContent = "dispatcher answered " + r.status;
+  } catch { $("fresh").textContent = "dispatcher not reachable"; }
+}
+tick();
+setInterval(tick, 2000);
+</script>
+</body>
+</html>

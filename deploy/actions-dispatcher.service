@@ -1,0 +1,18 @@
+# Linux systemd user service. Copy to ~/.config/systemd/user/, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now actions-dispatcher
+#   loginctl enable-linger "$USER"   # keep it running when you log out
+[Unit]
+Description=GitHub Actions dispatcher (one JIT runner container per job)
+After=network-online.target docker.service
+
+[Service]
+ExecStart=%h/.cargo/bin/actions-dispatcher
+Restart=always
+RestartSec=30
+# The dispatcher removes its runner containers itself on stop.
+KillMode=process
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

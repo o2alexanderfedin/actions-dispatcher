@@ -1,0 +1,114 @@
+# actions-dispatcher
+
+Run GitHub Actions jobs on your own machine, each in a fresh container that is
+thrown away after the job.
+
+The dispatcher watches the repositories of the accounts and organizations you
+name. When a job asks for your label (`runs-on: [self-hosted, my-box]`), it
+registers a one-job ([just-in-time](https://docs.github.com/en/rest/actions/self-hosted-runners#create-configuration-for-a-just-in-time-runner-for-a-repository))
+runner for that repository and starts it in a new Docker container. The runner
+takes the job, the container ends, and Docker removes it. Oldest job first, at
+most `max_jobs` at a time. A web page shows what it is doing.
+
+- **No standing runners.** Nothing is registered while no job waits.
+- **Clean every time.** Each job starts from the image; caches you choose are
+  kept in Docker volumes.
+- **Fork pull requests never run.** A public repository cannot run a
+  stranger's code on your machine.
+- **Observable.** Web UI, JSON API and Prometheus metrics.
+
+## Requirements
+
+- Docker (Docker Desktop, OrbStack, or Docker Engine on Linux).
+- The [GitHub CLI](https://cli.github.com/) `gh`, logged in (`gh auth login`)
+  as a user with admin rights on the repositories (needed to register runners).
+- Rust, to build it (`rust-toolchain.toml` pins the version).
+
+macOS and Linux are supported.
+
+## Install
+
+```sh
+cargo install --locked --git https://github.com/o2alexanderfedin/actions-dispatcher
+mkdir -p ~/.config/actions-dispatcher
+curl -fsSL https://raw.githubusercontent.com/o2alexanderfedin/actions-dispatcher/main/config.example.toml \
+  > ~/.config/actions-dispatcher/config.toml
+$EDITOR ~/.config/actions-dispatcher/config.toml   # set owners and label
+actions-dispatcher                                  # or --config PATH
+```
+
+Then open <http://127.0.0.1:8787>.
+
+To use the prebuilt job kinds (`rust-ci`, `cpp-ci`, `node-ci`), build their
+images once from a clone of this repository:
+
+```sh
+images/build.sh            # or: images/build.sh rust
+```
+
+### Run it as a service
+
+- **macOS:** edit `deploy/actions-dispatcher.plist` (replace `HOME_DIR`), copy
+  it to `~/Library/LaunchAgents/`, and run
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/actions-dispatcher.plist`.
+- **Linux:** copy `deploy/actions-dispatcher.service` to
+  `~/.config/systemd/user/`, then
+  `systemctl --user enable --now actions-dispatcher`.
+
+On stop, the dispatcher removes its runner containers; a running job is
+cancelled.
+
+## Use it in a workflow
+
+```yaml
+jobs:
+  test:
+    runs-on: [self-hosted, my-box]            # the plain runner image
+  build:
+    runs-on: [self-hosted, my-box, rust-ci]   # a job kind from the config
+```
+
+A repository is picked up when one of its workflow files names the label. A
+push re-reads its workflows at once; every repository is re-read about once
+per `discover_s` anyway.
+
+## Configuration
+
+See [`config.example.toml`](config.example.toml). The main keys:
+
+| Key | Meaning |
+| --- | --- |
+| `owners` | Accounts and organizations whose repositories (private and public, not archived) are served. |
+| `label` | The label a job names to run here. |
+| `max_jobs`, `cpus`, `memory` | Runners at the same time, and each container's limits. |
+| `kinds` | Job kinds: an extra label that picks an image, cache folders, and `nested`. |
+| `listen` | Address of the web UI and metrics. Keep it on loopback: there is no login. |
+
+### Job kinds and nested Docker
+
+A kind with `nested = true` (the `rust-ci` image) gives the job its own Docker
+engine and `/dev/fuse`, so a job can `docker build`, `docker run`, and mount
+FUSE as on GitHub's hosted runners. Everything the job starts goes away with
+its container. Each runner slot keeps its engine's images and build cache in a
+volume. The container is **privileged**, which is root on the Docker host: use
+it only for repositories whose writers you trust.
+
+Cache volumes are shared per *cache group*: repositories with the same set of
+users who can push share one cache, so nobody can plant cache entries that
+people outside their group reuse.
+
+## Observability
+
+| Endpoint | What |
+| --- | --- |
+| `/` | Web UI: runners, queued jobs, finished runs with their logs, events, repositories. |
+| `/api/state` | The same as JSON. |
+| `/api/runs/<runner>/log` | The tail of a runner's log. |
+| `/metrics` | Prometheus metrics (`dispatcher_*`). |
+| `/healthz` | `ok` while it runs. |
+
+Events also go to standard output, one line each.
+
+## License
+
+MIT

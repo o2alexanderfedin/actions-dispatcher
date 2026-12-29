@@ -1,0 +1,54 @@
+# actions-dispatcher config. Copy it to ~/.config/actions-dispatcher/config.toml
+# and change owners and label.
+
+# The accounts and organizations whose repositories are served (private and
+# public, not archived). The `gh` login of the dispatcher must be able to
+# register runners on them (admin rights on each repository).
+owners = ["your-github-login"]
+
+# A workflow runs a job here with `runs-on: [self-hosted, <label>]`, or
+# `runs-on: [self-hosted, <label>, rust-ci]` for a kind below.
+label = "my-box"
+
+# Runners at the same time, and the resources of each container.
+max_jobs = 2
+cpus = "4"
+memory = "6g"
+
+# The image of a job that names no kind.
+image = "ghcr.io/actions/actions-runner:latest"
+
+# Seconds between passes; how often every repository's workflows are read
+# again (a push re-reads at once); how long a runner may wait for a job.
+poll_s = 15
+discover_s = 3600
+idle_limit_s = 600
+
+# Web UI, JSON API (/api/state) and Prometheus metrics (/metrics). The UI has
+# no login: keep it on a loopback address.
+listen = "127.0.0.1:8787"
+
+# Runner logs go to <state_dir>/runs (default ~/.local/state/actions-dispatcher).
+# state_dir = "/path/to/state"
+
+# Job kinds: a job that also names `label` runs in `image`. Build the images
+# with images/build.sh. `caches` are kept between jobs in Docker volumes, one
+# set per kind and per group of repositories with the same writers.
+# `nested = true` gives the job its own Docker engine and /dev/fuse: the
+# container runs privileged, which is root on the Docker host, so use it only
+# for repositories whose writers you trust. Fork pull requests never run.
+[[kinds]]
+label = "rust-ci"
+image = "actions-dispatcher/rust:latest"
+caches = ["/home/runner/.cargo/registry", "/home/runner/.cargo/git", "/home/runner/.cache"]
+nested = true
+
+[[kinds]]
+label = "cpp-ci"
+image = "actions-dispatcher/cpp:latest"
+caches = ["/home/runner/.cache"]
+
+[[kinds]]
+label = "node-ci"
+image = "actions-dispatcher/node:latest"
+caches = ["/home/runner/.npm", "/home/runner/.cache"]

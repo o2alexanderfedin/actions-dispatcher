@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- macOS launchd agent. Replace HOME_DIR with your home folder, copy to
+     ~/Library/LaunchAgents/actions-dispatcher.plist, then:
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/actions-dispatcher.plist -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>actions-dispatcher</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>HOME_DIR/.cargo/bin/actions-dispatcher</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<!-- gh and docker must be on this PATH. -->
+		<key>PATH</key>
+		<string>HOME_DIR/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>HOME</key>
+		<string>HOME_DIR</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>StandardOutPath</key>
+	<string>HOME_DIR/.local/state/actions-dispatcher/dispatcher.log</string>
+	<key>StandardErrorPath</key>
+	<string>HOME_DIR/.local/state/actions-dispatcher/dispatcher.log</string>
+</dict>
+</plist>
