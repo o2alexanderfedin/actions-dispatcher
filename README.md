@@ -8,14 +8,18 @@ name. When a job asks for your label (`runs-on: [self-hosted, my-box]`), it
 registers a one-job ([just-in-time](https://docs.github.com/en/rest/actions/self-hosted-runners#create-configuration-for-a-just-in-time-runner-for-a-repository))
 runner for that repository and starts it in a new Docker container. The runner
 takes the job, the container ends, and Docker removes it. Oldest job first, at
-most `max_jobs` at a time. A web page shows what it is doing.
+as many at a time as the machine has memory and CPU for. A web page and a
+macOS menu bar app show what it is doing.
 
 - **No standing runners.** Nothing is registered while no job waits.
 - **Clean every time.** Each job starts from the image; caches you choose are
   kept in Docker volumes.
 - **Fork pull requests never run.** A public repository cannot run a
   stranger's code on your machine.
-- **Observable.** Web UI, JSON API and Prometheus metrics.
+- **Sized by the machine.** A job starts only when the Docker host has the
+  memory and CPU for it.
+- **Observable.** Web UI, JSON API, Prometheus metrics, and a macOS menu bar
+  and Dock app.
 
 ## Requirements
 
@@ -58,6 +62,19 @@ images/build.sh            # or: images/build.sh rust
 On stop, the dispatcher removes its runner containers; a running job is
 cancelled.
 
+### macOS menu bar and Dock app
+
+```sh
+macos/build-app.sh --install
+```
+
+It builds `Actions Dispatcher.app`, copies it to `/Applications`, keeps it in
+the Dock, and starts it at login. The menu bar shows the running jobs and
+`+N` queued jobs; its menu lists them with the host's free memory and load,
+and why a queued job waits. The Dock icon opens the dashboard in a window and
+shows the number of queued jobs as a badge. The app only reads the
+dispatcher's `/api/state`.
+
 ## Use it in a workflow
 
 ```yaml
@@ -80,9 +97,25 @@ See [`config.example.toml`](config.example.toml). The main keys:
 | --- | --- |
 | `owners` | Accounts and organizations whose repositories (private and public, not archived) are served. |
 | `label` | The label a job names to run here. |
-| `max_jobs`, `cpus`, `memory` | Runners at the same time, and each container's limits. |
+| `cpus`, `memory` | Each runner container's limits. |
+| `capacity` | When one more job fits (below). `max_jobs` is only a safety cap. |
 | `kinds` | Job kinds: an extra label that picks an image, cache folders, and `nested`. |
 | `listen` | Address of the web UI and metrics. Keep it on loopback: there is no login. |
+
+### How many jobs run at once
+
+The dispatcher measures the Docker host before it starts a job: from a
+throwaway container it reads the host's available memory, load and CPU count,
+and from `docker stats` how much more its running runners may still use (their
+memory limit minus their use). A job starts only when
+
+- available memory − what running jobs may still use − `capacity.reserve_memory`
+  ≥ the job's `memory`, and
+- the 1-minute load per CPU < `capacity.max_load`.
+
+At most one job starts per poll, so each decision sees the last one's effect.
+Other containers and VMs on the host count through its memory and load. The
+dashboard shows the measure and, when a job waits, why.
 
 ### Job kinds and nested Docker
 

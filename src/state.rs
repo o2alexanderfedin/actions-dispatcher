@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use crate::{config::Config, github::QueuedJob, github::RateLimit};
+use crate::{capacity::Capacity, config::Config, github::QueuedJob, github::RateLimit};
 
 const EVENTS: usize = 500;
 const FINISHED: usize = 200;
@@ -67,6 +67,13 @@ pub struct State {
     pub last_pass_ms: u64,
     pub rate_limit: Option<RateLimit>,
     pub stopping: bool,
+    /// The last measure of the Docker host, and when it was taken.
+    pub capacity: Option<Capacity>,
+    pub capacity_at: Option<DateTime<Utc>>,
+    /// Why the oldest queued job has no runner yet, if it waits for room.
+    pub waiting_reason: Option<String>,
+    /// Progress of a long read of the repositories' workflows.
+    pub discovering: Option<String>,
 }
 
 impl State {
@@ -85,6 +92,10 @@ impl State {
             last_pass_ms: 0,
             rate_limit: None,
             stopping: false,
+            capacity: None,
+            capacity_at: None,
+            waiting_reason: None,
+            discovering: None,
         }
     }
 
@@ -211,6 +222,36 @@ impl State {
             "Duration of the last pass.",
             &one(self.last_pass_ms as f64 / 1000.0),
         );
+        if let Some(c) = &self.capacity {
+            put(
+                "host_memory_bytes",
+                "gauge",
+                "Docker host memory, by kind.",
+                &[
+                    ("{kind=\"total\"}".into(), c.mem_total as f64),
+                    ("{kind=\"available\"}".into(), c.mem_available as f64),
+                    ("{kind=\"promised\"}".into(), c.mem_promised as f64),
+                ],
+            );
+            put(
+                "host_cpus",
+                "gauge",
+                "Docker host CPUs.",
+                &one(c.cpus as f64),
+            );
+            put(
+                "host_load1",
+                "gauge",
+                "Docker host 1-minute load.",
+                &one(c.load1),
+            );
+            put(
+                "host_blocked",
+                "gauge",
+                "1 while the host has no room for a new job.",
+                &one(c.blocked.is_some() as u8 as f64),
+            );
+        }
         if let Some(r) = &self.rate_limit {
             put(
                 "github_rate_remaining",

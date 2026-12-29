@@ -31,6 +31,9 @@
   dialog { width:min(1100px, 95vw); height:80vh; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--fg); padding:0; }
   dialog header { justify-content:space-between; }
   dialog pre { margin:0; padding:12px 16px; height:calc(80vh - 56px); overflow:auto; font-size:12px; white-space:pre-wrap; }
+  .notice { padding:8px 12px; border:1px solid var(--warn); border-radius:8px; color:var(--warn); }
+  .bar { height:6px; background:var(--line); border-radius:3px; margin-top:6px; overflow:hidden; }
+  .bar > div { height:100%; background:var(--busy); }
   .cols { display:grid; grid-template-columns: 1fr 1fr; gap:18px; }
   @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
 </style>
@@ -42,7 +45,9 @@
   <span class="muted" id="fresh"></span>
 </header>
 <main>
+  <div id="notice" class="notice" hidden></div>
   <section class="tiles" id="tiles"></section>
+  <section class="tiles" id="host"></section>
   <section><h2>Runners</h2><div id="runners"></div></section>
   <section><h2>Queued jobs</h2><div id="queued"></div></section>
   <section><h2>Finished</h2><div id="finished"></div></section>
@@ -100,13 +105,32 @@ async function openLog(name) {
 $("logclose").onclick = () => $("logbox").close();
 $("logbox").addEventListener("close", () => clearInterval(logTimer));
 
+function gib(b) { return (b / 1073741824).toFixed(1) + " GiB"; }
+function meter(k, v, frac, cls = "") {
+  const t = tile(k, v, cls);
+  const bar = el("div", { class: "bar" }, el("div"));
+  bar.firstChild.style.width = Math.min(100, Math.max(0, frac * 100)).toFixed(0) + "%";
+  if (frac > 0.85) bar.firstChild.style.background = "var(--bad)";
+  t.append(bar);
+  return t;
+}
 function render(s) {
   const c = s.config, busy = s.runners.filter(r => r.job).length;
+  const notes = [s.discovering, s.waiting_reason && s.queued.length ? "queued jobs wait: " + s.waiting_reason : null].filter(Boolean);
+  $("notice").hidden = !notes.length;
+  $("notice").textContent = notes.join(" · ");
+  const h = s.capacity;
+  $("host").replaceChildren(...(h ? [
+    meter("host memory used (total " + gib(h.mem_total) + ")", gib(h.mem_total - h.mem_available), 1 - h.mem_available / h.mem_total),
+    tile("promised to running jobs", gib(h.mem_promised)),
+    meter("load (1 min) on " + h.cpus + " CPUs", h.load1.toFixed(1), h.load1 / h.cpus),
+    tile("new job", h.blocked ? "no room" : "fits", h.blocked ? "warn" : "ok"),
+  ] : [tile("host", "not measured yet")]));
   $("sub").textContent = `label ${c.label} · owners ${c.owners.join(", ")} · up ${ago(s.up_since)}` + (s.stopping ? " · stopping" : "");
-  $("fresh").textContent = s.last_pass ? `last pass ${time(s.last_pass)} (${(s.last_pass_ms / 1000).toFixed(1)} s)` : "first pass running";
+  $("fresh").textContent = s.last_pass ? `last pass ${time(s.last_pass)} (${(s.last_pass_ms / 1000).toFixed(1)} s)` : "first pass running" + (s.discovering ? ": " + s.discovering : "");
   const rl = s.rate_limit;
   $("tiles").replaceChildren(
-    tile("runners (busy / max)", `${busy} / ${c.max_jobs}`, busy ? "busy" : ""),
+    tile("runners busy (cap " + c.max_jobs + ")", busy, busy ? "busy" : ""),
     tile("waiting for a job", s.runners.length - busy),
     tile("queued jobs", s.queued.length, s.queued.length ? "warn" : ""),
     tile("repositories (label / listed)", `${s.repos.length} / ${s.repos_listed}`),

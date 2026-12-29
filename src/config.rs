@@ -56,7 +56,37 @@ pub struct Config {
     #[serde(default = "default_state_dir")]
     pub state_dir: PathBuf,
     #[serde(default)]
+    pub capacity: Capacity,
+    #[serde(default)]
     pub kinds: Vec<Kind>,
+}
+
+/// When one more job fits: see capacity.rs. `max_jobs` is only a safety cap.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capacity {
+    /// Memory to leave free on the Docker host for everything else.
+    #[serde(default = "default_reserve_memory")]
+    pub reserve_memory: String,
+    /// No job starts while the 1-minute load per CPU is at or above this.
+    #[serde(default = "default_max_load")]
+    pub max_load: f64,
+}
+
+impl Default for Capacity {
+    fn default() -> Self {
+        Capacity {
+            reserve_memory: default_reserve_memory(),
+            max_load: default_max_load(),
+        }
+    }
+}
+
+fn default_reserve_memory() -> String {
+    "2g".into()
+}
+fn default_max_load() -> f64 {
+    0.85
 }
 
 fn default_image() -> String {
@@ -69,7 +99,7 @@ fn default_memory() -> String {
     "6g".into()
 }
 fn default_max_jobs() -> usize {
-    2
+    16
 }
 fn default_poll_s() -> u64 {
     15
@@ -110,6 +140,17 @@ impl Config {
         }
         if cfg.label.trim().is_empty() {
             return Err(format!("{}: label is empty", path.display()));
+        }
+        for (key, value) in [
+            ("memory", &cfg.memory),
+            ("capacity.reserve_memory", &cfg.capacity.reserve_memory),
+        ] {
+            if crate::capacity::parse_bytes(value).is_none() {
+                return Err(format!(
+                    "{}: {key} = {value:?} is not a size like \"6g\"",
+                    path.display()
+                ));
+            }
         }
         if cfg.max_jobs == 0 {
             return Err(format!("{}: max_jobs must be at least 1", path.display()));

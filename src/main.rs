@@ -9,6 +9,7 @@
 //! `max_jobs` runners exist at the same time. A web UI and Prometheus metrics
 //! show what it does.
 
+mod capacity;
 mod config;
 mod github;
 mod runner;
@@ -137,14 +138,20 @@ async fn run(cfg: Config, state: Shared, stopping: Arc<AtomicBool>) {
     let mut discovery = Discovery::default();
     let mut rate_checked: Option<Instant> = None;
 
+    measure(&cfg, &state, &runners).await; // the host on the dashboard at once
     while !stopping.load(Ordering::SeqCst) {
         let pass = Instant::now();
         discovery.pass(&cfg, &state).await;
         reap(&cfg, &state, &mut runners).await;
-        if runners.len() < cfg.max_jobs && !discovery.repos.is_empty() {
+        if !discovery.repos.is_empty() {
             start(&cfg, &state, &mut runners, &discovery.repos).await;
         } else {
             state.lock().unwrap().queued.clear();
+        }
+        // Keep the capacity on the dashboard fresh even with an empty queue.
+        let measured = state.lock().unwrap().capacity_at;
+        if measured.is_none_or(|t| (Utc::now() - t).num_seconds() >= 60) {
+            measure(&cfg, &state, &runners).await;
         }
         if rate_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
             rate_checked = Some(Instant::now());
@@ -178,6 +185,9 @@ async fn run(cfg: Config, state: Shared, stopping: Arc<AtomicBool>) {
             .finish(r.view.clone(), "stopped".into());
     }
 }
+
+/// Repositories whose workflows are read at the same time.
+const DISCOVERY_READERS: usize = 8;
 
 /// Which repositories name the label. A workflow change is a push: the
 /// workflows of a repository are read again only when its push time changed,
@@ -220,17 +230,38 @@ impl Discovery {
             .filter(|r| listed.contains_key(*r))
             .cloned()
             .collect();
-        for name in changed {
-            match github::uses_label(name, &cfg.label).await {
+        // Read several repositories at a time: a first pass reads them all.
+        let total = changed.len();
+        let mut todo = changed.into_iter().cloned();
+        let mut reading = tokio::task::JoinSet::new();
+        let mut done = 0;
+        loop {
+            while reading.len() < DISCOVERY_READERS {
+                let Some(name) = todo.next() else { break };
+                let label = cfg.label.clone();
+                reading.spawn(async move {
+                    let uses = github::uses_label(&name, &label).await;
+                    (name, uses)
+                });
+            }
+            let Some(Ok((name, uses))) = reading.join_next().await else {
+                break;
+            };
+            done += 1;
+            if total > 20 {
+                state.lock().unwrap().discovering =
+                    Some(format!("reading workflows: {done} of {total} repositories"));
+            }
+            match uses {
                 Ok(true) => drop(new.insert(name.clone())),
-                Ok(false) => drop(new.remove(name)),
+                Ok(false) => drop(new.remove(&name)),
                 Err(e) => {
                     state.lock().unwrap().counters.github_errors += 1;
                     log(state, true, format!("discover {name}: {e}"));
                     continue;
                 }
             }
-            self.pushed.insert(name.clone(), listed[name].clone());
+            self.pushed.insert(name.clone(), listed[&name].clone());
         }
         if new != self.repos {
             let names: Vec<&str> = new.iter().map(String::as_str).collect();
@@ -249,6 +280,7 @@ impl Discovery {
             self.repos = new;
         }
         let mut s = state.lock().unwrap();
+        s.discovering = None;
         s.repos_listed = listed.len();
         s.repos = self.repos.iter().cloned().collect();
     }
@@ -300,7 +332,36 @@ async fn reap(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>) {
     runner::prune_logs(cfg);
 }
 
-/// Starts a runner for each waiting job, oldest first, while slots are free.
+/// Measures the Docker host and keeps the result for the dashboard. Logs when
+/// the reason that blocks new jobs changes.
+async fn measure(cfg: &Config, state: &Shared, runners: &[Runner]) -> Option<capacity::Capacity> {
+    let names: Vec<String> = runners.iter().map(|r| r.view.name.clone()).collect();
+    let got = capacity::measure(cfg, &names).await;
+    let mut s = state.lock().unwrap();
+    s.capacity_at = Some(Utc::now());
+    match got {
+        Ok(c) => {
+            let before = s.capacity.as_ref().and_then(|c| c.blocked.clone());
+            if c.blocked != before {
+                match &c.blocked {
+                    Some(why) => s.log(false, format!("no new job: {why}")),
+                    None if before.is_some() => s.log(false, "room for a new job again"),
+                    None => {}
+                }
+            }
+            s.capacity = Some(c.clone());
+            Some(c)
+        }
+        Err(e) => {
+            s.log(true, e);
+            None
+        }
+    }
+}
+
+/// Starts a runner for the oldest waiting job that has no runner yet, when
+/// the host has room for it: at most one per pass, so the next pass measures
+/// the host with that job in it.
 async fn start(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>, repos: &BTreeSet<String>) {
     let mut waiting = Vec::new();
     for repo in repos {
@@ -324,7 +385,9 @@ async fn start(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>, repos: &
     }
     for job in waiting {
         if runners.len() >= cfg.max_jobs {
-            break;
+            state.lock().unwrap().waiting_reason =
+                Some(format!("max_jobs: {} runners", cfg.max_jobs));
+            return;
         }
         if let Some(n) = idle
             .get_mut(&(job.repo.clone(), job.kind.clone()))
@@ -333,6 +396,14 @@ async fn start(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>, repos: &
             *n -= 1;
             continue;
         }
+        let Some(room) = measure(cfg, state, runners).await else {
+            return;
+        };
+        if let Some(why) = room.blocked {
+            state.lock().unwrap().waiting_reason = Some(why);
+            return;
+        }
+        state.lock().unwrap().waiting_reason = None;
         let used: BTreeSet<usize> = runners.iter().map(|r| r.view.slot).collect();
         let slot = (0..cfg.max_jobs)
             .find(|i| !used.contains(i))
@@ -356,5 +427,7 @@ async fn start(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>, repos: &
                 log(state, true, format!("start for {}: {e}", job.repo));
             }
         }
+        return; // one start per pass
     }
+    state.lock().unwrap().waiting_reason = None;
 }
