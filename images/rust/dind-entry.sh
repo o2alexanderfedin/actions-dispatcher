@@ -5,6 +5,14 @@
 # container it starts goes away with this one. Then it runs the command.
 set -euo pipefail
 if [ "${DISPATCHER_DIND:-0}" = 1 ]; then
+  # dind mounts a tmpfs on /tmp unless /tmp is already a mount: that caps /tmp
+  # at half the memory and keeps its files in memory. Give /tmp the
+  # container's disk instead, as a runner without nested Docker has.
+  if ! mountpoint -q /tmp; then
+    sudo -n mkdir -p /var/tmp/job-tmp
+    sudo -n chmod 1777 /var/tmp/job-tmp
+    sudo -n mount --bind /var/tmp/job-tmp /tmp
+  fi
   sudo -n /usr/local/bin/dind dockerd --group docker >/tmp/dockerd.log 2>&1 &
   for _ in $(seq 60); do docker info >/dev/null 2>&1 && break; sleep 1; done
   docker info --format 'nested Docker {{.ServerVersion}} ({{.Driver}})' || { cat /tmp/dockerd.log; exit 1; }
