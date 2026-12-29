@@ -308,20 +308,28 @@ async fn reap(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>) {
     for mut r in runners.drain(..) {
         r.refresh_job();
         if let Some(code) = r.exited() {
-            let result = match code {
-                0 => "ok".to_string(),
-                runner::EXIT_UNKNOWN => "ended (adopted: exit unknown)".to_string(),
-                _ => format!("failed (exit {code})"),
+            r.refresh_job();
+            let job = r.job_result();
+            let (verdict, result) = runner::outcome(job.as_deref(), code);
+            let key = match verdict {
+                runner::Verdict::Succeeded => "ok",
+                runner::Verdict::Failed => "failed",
+                runner::Verdict::Cancelled => "cancelled",
+                runner::Verdict::Unknown => "unknown",
             };
-            let failed = code != 0 && code != runner::EXIT_UNKNOWN;
-            log(state, failed, format!("end {}: {result}", r.view.name));
+            log(
+                state,
+                verdict != runner::Verdict::Succeeded,
+                format!("end {}: {result}", r.view.name),
+            );
             let mut s = state.lock().unwrap();
-            if failed {
-                s.counters.failed += 1
-            } else {
-                s.counters.ok += 1
+            match verdict {
+                runner::Verdict::Succeeded => s.counters.ok += 1,
+                runner::Verdict::Failed => s.counters.failed += 1,
+                runner::Verdict::Cancelled => s.counters.cancelled += 1,
+                runner::Verdict::Unknown => s.counters.unknown += 1,
             }
-            s.finish(r.view.clone(), result);
+            s.finish(r.view.clone(), result, key);
         } else if r.view.job.is_none()
             && (Utc::now() - r.view.started).num_seconds() as u64 > cfg.idle_limit_s
         {
@@ -336,7 +344,7 @@ async fn reap(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>) {
             r.stop().await;
             let mut s = state.lock().unwrap();
             s.counters.idle_stopped += 1;
-            s.finish(r.view.clone(), "idle".into());
+            s.finish(r.view.clone(), "idle: no job came".into(), "idle");
         } else {
             keep.push(r);
         }

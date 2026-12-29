@@ -92,7 +92,8 @@ function table(head, rows, empty) {
 }
 function tile(k, v, cls = "") { return el("div", { class: "tile" }, el("div", { class: "v " + cls }, String(v)), el("div", { class: "k" }, k)); }
 function logLink(name) { return el("button", { class: "link mono", on: () => openLog(name) }, name); }
-function result(r) { return el("span", { class: "pill " + (r === "ok" ? "ok" : r === "idle" || r === "stopped" ? "warn" : "bad") }, r); }
+// The colour follows the verdict; the text says what happened.
+function result(f) { return el("span", { class: "pill " + ({ ok: "ok", failed: "bad", cancelled: "warn", unknown: "warn", idle: "warn" }[f.verdict] || "warn") }, f.result); }
 
 let logTimer = null;
 async function openLog(name) {
@@ -197,7 +198,8 @@ function render(s) {
     tile("queued jobs", s.queued.length, s.queued.length ? "warn" : ""),
     tile("repositories (label / listed)", `${s.repos.length} / ${s.repos_listed}`),
     tile("runners started", s.counters.started),
-    tile("ok / failed / idle", `${s.counters.ok} / ${s.counters.failed} / ${s.counters.idle_stopped}`, s.counters.failed ? "bad" : ""),
+    tile("jobs ok / failed / cancelled / result unknown", `${s.counters.ok} / ${s.counters.failed} / ${s.counters.cancelled} / ${s.counters.unknown}`, s.counters.failed ? "bad" : s.counters.unknown ? "warn" : ""),
+    tile("idle runners stopped", s.counters.idle_stopped),
     tile("errors (start / GitHub)", `${s.counters.start_errors} / ${s.counters.github_errors}`, s.counters.start_errors + s.counters.github_errors ? "bad" : ""),
     tile("GitHub calls left", rl ? `${rl.remaining} / ${rl.limit}` : "?", rl && rl.remaining < rl.limit / 10 ? "bad" : ""),
   );
@@ -210,7 +212,7 @@ function render(s) {
     "No queued job."));
   $("finished").replaceChildren(table(["ended", "runner", "repository", "kind", "job", "took", "result"],
     s.finished.slice().reverse().slice(0, 50).map(f => [time(f.ended), logLink(f.name), f.repo, f.kind || "plain", f.job || "",
-      ago(new Date(Date.now() - (new Date(f.ended) - new Date(f.started)))), result(f.result)]),
+      ago(new Date(Date.now() - (new Date(f.ended) - new Date(f.started)))), result(f)]),
     "Nothing finished since the start."));
   $("events").replaceChildren(table(["time", "event"],
     s.events.slice().reverse().map(e => [time(e.at), el("span", { class: e.error ? "bad mono" : "mono" }, e.text)]), "No event."));
