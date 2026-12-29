@@ -59,8 +59,8 @@ images/build.sh            # or: images/build.sh rust
   `~/.config/systemd/user/`, then
   `systemctl --user enable --now actions-dispatcher`.
 
-On stop, the dispatcher removes its runner containers; a running job is
-cancelled.
+A stop or restart of the dispatcher leaves running jobs alone; the next
+process adopts their runners from their container labels.
 
 ### macOS menu bar and Dock app
 
@@ -104,13 +104,16 @@ See [`config.example.toml`](config.example.toml). The main keys:
 
 ### How many jobs run at once
 
-The dispatcher measures the Docker host before it starts a job: from a
-throwaway container it reads the host's available memory, load and CPU count,
-and from `docker stats` how much more its running runners may still use (their
-memory limit minus their use). A job starts only when
+The dispatcher measures the Docker host before it starts a job: through a
+small probe container it reads the host's available memory, free disk, load
+and CPU count, and from `docker stats` how much more the running runners
+(containers named `<label>-*`) may still use. A job starts only when
 
 - available memory − what running jobs may still use − `capacity.reserve_memory`
-  ≥ the job's `memory`, and
+  ≥ the job's `memory`,
+- free disk − `capacity.disk_per_job` per running job − `capacity.reserve_disk`
+  ≥ `capacity.disk_per_job` (on macOS the free disk is also capped by the
+  Mac's own free disk, where the Docker VM's disk image lives), and
 - the 1-minute load per CPU < `capacity.max_load`.
 
 At most one job starts per poll, so each decision sees the last one's effect.
