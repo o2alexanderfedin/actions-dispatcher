@@ -171,15 +171,22 @@ impl Runner {
     }
 }
 
-async fn docker(args: &[&str]) -> String {
+/// The output of a docker command, or None when it failed.
+async fn docker_ok(args: &[&str]) -> Option<String> {
     let run = Command::new("docker")
         .args(args)
         .stdin(Stdio::null())
         .output();
     match tokio::time::timeout(Duration::from_secs(60), run).await {
-        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).into_owned(),
-        _ => String::new(),
+        Ok(Ok(out)) if out.status.success() => {
+            Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        }
+        _ => None,
     }
+}
+
+async fn docker(args: &[&str]) -> String {
+    docker_ok(args).await.unwrap_or_default()
 }
 
 /// Takes over the running runners of an earlier dispatcher process (only
@@ -190,10 +197,17 @@ pub async fn adopt(cfg: &Config) -> (Vec<Runner>, usize) {
     let format = format!("{{{{.Names}}}}\t{{{{.State}}}}\t{{{{.Label \"{META}\"}}}}");
     let mut adopted = Vec::new();
     let mut remove = Vec::new();
-    for line in docker(&["ps", "-a", "--filter", &filter, "--format", &format])
-        .await
-        .lines()
-    {
+    // A failed listing would look like "nothing to adopt": try a few times.
+    let mut listing = String::new();
+    for attempt in 0..5 {
+        if let Some(out) = docker_ok(&["ps", "-a", "--filter", &filter, "--format", &format]).await
+        {
+            listing = out;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
+    }
+    for line in listing.lines() {
         let mut cols = line.splitn(3, '\t');
         let (name, state, meta) = (
             cols.next().unwrap_or(""),

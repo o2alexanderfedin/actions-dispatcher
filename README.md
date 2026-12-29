@@ -116,6 +116,27 @@ and CPU count, and from `docker stats` how much more the running runners
   Mac's own free disk, where the Docker VM's disk image lives), and
 - the 1-minute load per CPU < `capacity.max_load`.
 
+So the number of runners follows the host: the dashboard, `/metrics` and the
+menu bar app show the current limit (running runners plus as many more as
+memory, disk and CPU hold now) and which resource sets it. `max_jobs` only
+caps it.
+
+### Changing limits while it runs
+
+The dashboard's Limits panel has a slider per limit; the menu bar app has a
+Limits menu with preset values. Both send `POST /api/limits` with the changed
+keys, for example:
+
+```sh
+curl -X POST -H 'content-type: application/json' \
+  http://127.0.0.1:8787/api/limits -d '{"max_jobs": 3, "disk_per_job": "50g"}'
+```
+
+A change applies at the next pass, is written back to the config file (its
+comments kept), and is logged in Events. A bad value refuses the whole change.
+Only requests from this machine are taken. Running runners keep the memory
+and CPU limits they started with.
+
 At most one job starts per poll, so each decision sees the last one's effect.
 Other containers and VMs on the host count through its memory and load. The
 dashboard shows the measure and, when a job waits, why.

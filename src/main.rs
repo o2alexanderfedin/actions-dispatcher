@@ -12,6 +12,7 @@
 mod capacity;
 mod config;
 mod github;
+mod limits;
 mod runner;
 mod state;
 mod web;
@@ -76,7 +77,7 @@ async fn main() -> ExitCode {
         eprintln!("actions-dispatcher: {}: {e}", cfg.runs_dir().display());
         return ExitCode::FAILURE;
     }
-    let state: Shared = Arc::new(Mutex::new(State::new(cfg.clone())));
+    let state: Shared = Arc::new(Mutex::new(State::new(cfg.clone(), path.clone())));
     let listener = match tokio::net::TcpListener::bind(&cfg.listen).await {
         Ok(l) => l,
         Err(e) => {
@@ -126,6 +127,8 @@ async fn run(cfg: Config, state: Shared, stopping: Arc<AtomicBool>) {
             ),
         );
     }
+    // On the dashboard at once: the first pass reads every repository first.
+    state.lock().unwrap().runners = runners.iter().map(|r| r.view.clone()).collect();
     // Refresh the plain image in the background: a pull can take minutes.
     let (image, pulled) = (cfg.image.clone(), state.clone());
     tokio::spawn(async move {
@@ -153,6 +156,8 @@ async fn run(cfg: Config, state: Shared, stopping: Arc<AtomicBool>) {
     measure(&cfg, &state).await; // the host on the dashboard at once
     while !stopping.load(Ordering::SeqCst) {
         let pass = Instant::now();
+        // The limits may have changed through the web UI, the app or the API.
+        let cfg = state.lock().unwrap().config.clone();
         discovery.pass(&cfg, &state).await;
         reap(&cfg, &state, &mut runners).await;
         if !discovery.repos.is_empty() {

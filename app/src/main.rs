@@ -2,8 +2,9 @@
 //!
 //! The menu bar shows busy/max runners and queued jobs; its menu lists what
 //! runs and opens the dashboard. The Dock icon opens the dashboard in a window
-//! and shows the number of queued jobs as a badge. The app only reads the
-//! dispatcher's `/api/state`; the dispatcher itself runs as a service.
+//! and shows the number of queued jobs as a badge. Its Limits menu changes the
+//! dispatcher's limits through `/api/limits`; the dispatcher itself runs as a
+//! service.
 //!
 //! `actions-dispatcher-app --write-icons DIR` writes the app icon PNGs (used
 //! by `macos/build-app.sh`).
@@ -20,13 +21,14 @@ use tao::{
 };
 use tray_icon::{
     TrayIcon, TrayIconBuilder,
-    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
 };
 use wry::{WebView, WebViewBuilder};
 
 /// The part of the dispatcher state the app shows.
 #[derive(Clone, Deserialize)]
 struct State {
+    config: Limits,
     runners: Vec<Runner>,
     queued: Vec<Queued>,
     counters: Counters,
@@ -35,8 +37,26 @@ struct State {
     waiting_reason: Option<String>,
     discovering: Option<String>,
 }
+/// The limits, as the dispatcher's config holds them.
+#[derive(Clone, Deserialize)]
+struct Limits {
+    max_jobs: usize,
+    cpus: String,
+    memory: String,
+    capacity: CapacityLimits,
+}
+#[derive(Clone, Deserialize)]
+struct CapacityLimits {
+    reserve_memory: String,
+    max_load: f64,
+    disk_per_job: String,
+    reserve_disk: String,
+}
 #[derive(Clone, Deserialize)]
 struct Capacity {
+    runners: usize,
+    limit: usize,
+    limited_by: String,
     mem_total: u64,
     mem_available: u64,
     disk_total: u64,
@@ -65,7 +85,7 @@ struct Counters {
 
 enum UserEvent {
     /// The state, or None when the dispatcher did not answer.
-    State(Option<State>),
+    State(Option<Box<State>>),
     Menu(MenuEvent),
 }
 
@@ -132,6 +152,7 @@ fn main() {
                     .ok();
             }
             Event::UserEvent(UserEvent::State(state)) => {
+                let state = state.map(|s| *s);
                 if let Some(t) = &tray {
                     t.set_title(Some(title(&state)));
                     t.set_menu(Some(Box::new(menu(&state, &url))));
@@ -148,7 +169,11 @@ fn main() {
                 "browser" => drop(Command::new("open").arg(&url).status()),
                 "restart" => restart_dispatcher(),
                 "quit" => *flow = ControlFlow::Exit,
-                _ => {}
+                id => {
+                    if let Some(change) = id.strip_prefix("limit:") {
+                        set_limit(&url, change);
+                    }
+                }
             },
             // A click on the Dock icon.
             Event::Reopen { .. } => open_dashboard(&mut dashboard, target, &url, reachable),
@@ -165,7 +190,10 @@ fn main() {
 fn poll(url: String, proxy: EventLoopProxy<UserEvent>) {
     thread::spawn(move || {
         loop {
-            if proxy.send_event(UserEvent::State(fetch(&url))).is_err() {
+            if proxy
+                .send_event(UserEvent::State(fetch(&url).map(Box::new)))
+                .is_err()
+            {
                 return; // the app ended
             }
             thread::sleep(Duration::from_secs(5));
@@ -184,7 +212,12 @@ fn title(state: &Option<State>) -> String {
             } else {
                 format!(" +{}", s.queued.len())
             };
-            format!(" {busy}{queued}")
+            // The limit follows free memory, disk and CPU (and the cap).
+            let limit = s
+                .capacity
+                .as_ref()
+                .map_or(String::new(), |c| format!("/{}", c.limit));
+            format!(" {busy}{limit}{queued}")
         }
     }
 }
@@ -207,6 +240,10 @@ fn menu(state: &Option<State>, url: &str) -> Menu {
                 s.queued.len()
             ));
             if let Some(c) = &s.capacity {
+                info(format!(
+                    "limit now: {} runners ({} running) · set by {} · cap {}",
+                    c.limit, c.runners, c.limited_by, s.config.max_jobs
+                ));
                 info(format!(
                     "host: {} of {} memory free · {} of {} disk free · load {:.1} on {} CPUs",
                     gib(c.mem_available),
@@ -251,6 +288,9 @@ fn menu(state: &Option<State>, url: &str) -> Menu {
         }
     }
     let _ = menu.append(&PredefinedMenuItem::separator());
+    if let Some(s) = state {
+        let _ = menu.append(&limits_menu(&s.config));
+    }
     let _ = menu.append(&MenuItem::with_id(
         "dashboard",
         "Open Dashboard",
@@ -344,3 +384,94 @@ fn set_badge(text: Option<String>) {
 
 #[cfg(not(target_os = "macos"))]
 fn set_badge(_: Option<String>) {}
+
+/// The Limits submenu: one submenu per limit, its preset values, the current
+/// one checked. A pick sends `limit:<key>:<value>`.
+fn limits_menu(l: &Limits) -> Submenu {
+    let c = &l.capacity;
+    let max_jobs = l.max_jobs.to_string();
+    let max_load = c.max_load.to_string();
+    let rows: [(&str, &str, &str, &[&str]); 7] = [
+        (
+            "max_jobs",
+            "Max runners (cap)",
+            &max_jobs,
+            &["1", "2", "3", "4", "6", "8", "12", "16"],
+        ),
+        (
+            "memory",
+            "Memory per job",
+            &l.memory,
+            &["4g", "6g", "8g", "12g", "16g"],
+        ),
+        ("cpus", "CPUs per job", &l.cpus, &["2", "4", "6", "8"]),
+        (
+            "disk_per_job",
+            "Disk per job",
+            &c.disk_per_job,
+            &["20g", "30g", "50g", "80g", "120g"],
+        ),
+        (
+            "reserve_memory",
+            "Memory reserve",
+            &c.reserve_memory,
+            &["1g", "2g", "4g", "8g"],
+        ),
+        (
+            "reserve_disk",
+            "Disk reserve",
+            &c.reserve_disk,
+            &["20g", "50g", "100g", "180g"],
+        ),
+        (
+            "max_load",
+            "Max load per CPU",
+            &max_load,
+            &["0.5", "0.7", "0.85", "1", "1.5"],
+        ),
+    ];
+    let menu = Submenu::new("Limits", true);
+    for (key, name, current, presets) in rows {
+        let sub = Submenu::new(format!("{name}: {current}"), true);
+        let mut values: Vec<&str> = presets.to_vec();
+        if !values.contains(&current) {
+            values.push(current);
+        }
+        for v in values {
+            let _ = sub.append(&CheckMenuItem::with_id(
+                format!("limit:{key}:{v}"),
+                v,
+                true,
+                v == current,
+                None,
+            ));
+        }
+        let _ = menu.append(&sub);
+    }
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&MenuItem::new("All limits: Open Dashboard", false, None));
+    menu
+}
+
+/// Sends one limit change (`key:value`) to the dispatcher, off the UI thread.
+/// The menu shows the result at the next refresh.
+fn set_limit(url: &str, change: &str) {
+    let Some((key, value)) = change.split_once(':') else {
+        return;
+    };
+    let value = match key {
+        "max_jobs" | "max_load" => value.to_string(),
+        _ => format!("{value:?}"),
+    };
+    let body = format!("{{\"{key}\": {value}}}");
+    let url = format!("{url}api/limits");
+    thread::spawn(move || {
+        let sent = ureq::post(&url)
+            .header("content-type", "application/json")
+            .header("x-dispatcher-client", "menu bar app")
+            .send(&body);
+        if let Err(e) = sent {
+            eprintln!("limit {body}: {e}");
+        }
+    });
+}

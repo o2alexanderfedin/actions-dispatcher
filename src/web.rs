@@ -1,13 +1,17 @@
-//! The web UI, its JSON API, and Prometheus metrics. Read-only; no login, so
-//! it must listen on a loopback address.
+//! The web UI, its JSON API, and Prometheus metrics. No login, so it must
+//! listen on a loopback address. The one write, POST /api/limits, takes JSON
+//! only (a cross-site form cannot send it) and refuses a request whose Host or
+//! Origin is not this loopback address (DNS rebinding).
 
 use axum::{
     Json, Router,
     extract::{Path, State as Extract},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
+
+use crate::limits::{self, Limits};
 use tokio::net::TcpListener;
 
 use crate::Shared;
@@ -21,6 +25,7 @@ pub async fn serve(listener: TcpListener, state: Shared) {
         .route("/", get(|| async { Html(PAGE) }))
         .route("/api/state", get(api_state))
         .route("/api/runs/{name}/log", get(run_log))
+        .route("/api/limits", get(get_limits).post(set_limits))
         .route("/metrics", get(metrics))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state);
@@ -64,5 +69,89 @@ async fn run_log(Extract(state): Extract<Shared>, Path(name): Path<String>) -> R
                 .into_response()
         }
         Err(_) => (StatusCode::NOT_FOUND, "no log").into_response(),
+    }
+}
+
+async fn get_limits(Extract(state): Extract<Shared>) -> Response {
+    Json(Limits::of(&state.lock().unwrap().config)).into_response()
+}
+
+/// True when Host (and Origin, if sent) name a loopback address.
+fn local(headers: &HeaderMap) -> bool {
+    let loopback = |h: &str| {
+        let host = h.rsplit_once(':').map_or(h, |(h, _)| h);
+        matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+    };
+    let host_ok = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(loopback);
+    let origin_ok = match headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) {
+        None => true,
+        Some(o) => o.strip_prefix("http://").is_some_and(loopback),
+    };
+    host_ok && origin_ok
+}
+
+async fn set_limits(
+    Extract(state): Extract<Shared>,
+    headers: HeaderMap,
+    Json(change): Json<Limits>,
+) -> Response {
+    if !local(&headers) {
+        return (StatusCode::FORBIDDEN, "only from this machine").into_response();
+    }
+    let from = headers
+        .get("x-dispatcher-client")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("API")
+        .to_string();
+    let mut s = state.lock().unwrap();
+    let mut cfg = s.config.clone();
+    match change.apply(&mut cfg) {
+        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+        Ok(changes) => {
+            if !changes.is_empty() {
+                if let Err(e) = limits::save(&s.config_path, &cfg) {
+                    s.log(true, format!("limits not saved: {e}"));
+                    return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+                }
+                s.config = cfg;
+                s.log(
+                    false,
+                    format!("limits: {} (from {from})", changes.join(", ")),
+                );
+            }
+            Json(Limits::of(&s.config)).into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(host: &str, origin: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, host.parse().unwrap());
+        if let Some(o) = origin {
+            h.insert(header::ORIGIN, o.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn only_loopback_requests_may_change_limits() {
+        assert!(local(&headers("127.0.0.1:8787", None)));
+        assert!(local(&headers(
+            "localhost:8787",
+            Some("http://127.0.0.1:8787")
+        )));
+        assert!(!local(&headers("evil.example:8787", None)));
+        assert!(!local(&headers(
+            "127.0.0.1:8787",
+            Some("http://evil.example")
+        )));
+        assert!(!local(&headers("127.0.0.1:8787", Some("null"))));
     }
 }
