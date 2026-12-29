@@ -79,6 +79,10 @@ struct Queued {
 struct Counters {
     ok: u64,
     failed: u64,
+    #[serde(default)]
+    cancelled: u64,
+    #[serde(default)]
+    unknown: u64,
     start_errors: u64,
     github_errors: u64,
 }
@@ -284,7 +288,15 @@ fn menu(state: &Option<State>, url: &str) -> Menu {
             } else {
                 String::new()
             };
-            info(format!("ok {} · failed {}{errors}", c.ok, c.failed));
+            let unknown = if c.unknown > 0 {
+                format!(" · result unknown {}", c.unknown)
+            } else {
+                String::new()
+            };
+            info(format!(
+                "jobs ok {} · failed {} · cancelled {}{unknown}{errors}",
+                c.ok, c.failed, c.cancelled
+            ));
         }
     }
     let _ = menu.append(&PredefinedMenuItem::separator());

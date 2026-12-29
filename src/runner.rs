@@ -158,6 +158,15 @@ impl Runner {
         }
     }
 
+    /// The job's result as the runner logged it ("Succeeded", "Failed", ...),
+    /// or None when the log has none (no job, or the runner ended early).
+    pub fn job_result(&self) -> Option<String> {
+        let text = fs::read_to_string(&self.logfile).unwrap_or_default();
+        let rest = text.rsplit_once("completed with result: ")?.1;
+        let word = rest.split_whitespace().next()?.trim_end_matches('.');
+        (!word.is_empty()).then(|| word.to_string())
+    }
+
     pub async fn stop(&mut self) {
         let rm = Command::new("docker")
             .args(["rm", "-f", &self.view.name])
@@ -271,5 +280,86 @@ pub fn prune_logs(cfg: &Config) {
     let extra = files.len().saturating_sub(100);
     for (_, path) in files.into_iter().take(extra) {
         let _ = fs::remove_file(path);
+    }
+}
+
+/// How a run ended, for the counters and the colour on the dashboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Succeeded,
+    Failed,
+    Cancelled,
+    /// No job result in the log: never reported as a success.
+    Unknown,
+}
+
+/// The verdict and the text shown for a run, from the job result in the
+/// runner log and the runner's exit code. A missing result is never taken as
+/// a success, and a runner that exited badly is always named.
+pub fn outcome(job: Option<&str>, exit: i32) -> (Verdict, String) {
+    let verdict = match job {
+        Some("Succeeded" | "SucceededWithIssues") => Verdict::Succeeded,
+        Some("Failed" | "Abandoned") => Verdict::Failed,
+        Some("Canceled" | "Cancelled" | "Skipped") => Verdict::Cancelled,
+        _ => Verdict::Unknown,
+    };
+    let mut text = match job {
+        Some(j) => format!("job {}", j.to_lowercase()),
+        None => "job result unknown (none in the runner log)".to_string(),
+    };
+    let verdict = match exit {
+        0 => verdict,
+        EXIT_UNKNOWN => {
+            text.push_str(" · runner exit unknown (adopted)");
+            verdict
+        }
+        code => {
+            text.push_str(&format!(" · runner exit {code}"));
+            if verdict == Verdict::Succeeded {
+                Verdict::Failed
+            } else {
+                verdict
+            }
+        }
+    };
+    (verdict, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_job_result_decides_and_nothing_missing_counts_as_success() {
+        assert_eq!(
+            outcome(Some("Succeeded"), 0),
+            (Verdict::Succeeded, "job succeeded".into())
+        );
+        assert_eq!(
+            outcome(Some("Failed"), 0),
+            (Verdict::Failed, "job failed".into())
+        );
+        assert_eq!(
+            outcome(Some("Canceled"), 0),
+            (Verdict::Cancelled, "job canceled".into())
+        );
+        assert_eq!(outcome(None, 0).0, Verdict::Unknown);
+        assert_eq!(outcome(Some("Whatever"), 0).0, Verdict::Unknown);
+        // A runner that exits badly is named, and a success with it is a failure.
+        assert_eq!(
+            outcome(Some("Succeeded"), 2),
+            (Verdict::Failed, "job succeeded · runner exit 2".into())
+        );
+        assert_eq!(
+            outcome(None, 137),
+            (
+                Verdict::Unknown,
+                "job result unknown (none in the runner log) · runner exit 137".into()
+            )
+        );
+        assert_eq!(
+            outcome(Some("Failed"), EXIT_UNKNOWN).1,
+            "job failed · runner exit unknown (adopted)"
+        );
     }
 }

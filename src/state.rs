@@ -30,8 +30,10 @@ pub struct Finished {
     #[serde(flatten)]
     pub runner: RunnerView,
     pub ended: DateTime<Utc>,
-    /// "ok", "failed (exit N)", "idle" (stopped: no job came) or "stopped".
+    /// What happened: the job result and, when not 0, the runner's exit code.
     pub result: String,
+    /// "ok", "failed", "cancelled", "unknown" or "idle" (no job came).
+    pub verdict: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -46,6 +48,9 @@ pub struct Counters {
     pub started: u64,
     pub ok: u64,
     pub failed: u64,
+    pub cancelled: u64,
+    /// Runs whose job result is not in the runner log.
+    pub unknown: u64,
     pub idle_stopped: u64,
     pub start_errors: u64,
     pub github_errors: u64,
@@ -125,7 +130,7 @@ impl State {
         self.events.push_back(event);
     }
 
-    pub fn finish(&mut self, runner: RunnerView, result: String) {
+    pub fn finish(&mut self, runner: RunnerView, result: String, verdict: &str) {
         if self.finished.len() == FINISHED {
             self.finished.pop_front();
         }
@@ -133,6 +138,7 @@ impl State {
             runner,
             ended: Utc::now(),
             result,
+            verdict: verdict.to_string(),
         });
     }
 
@@ -203,6 +209,8 @@ impl State {
             &[
                 ("{result=\"ok\"}".into(), c.ok as f64),
                 ("{result=\"failed\"}".into(), c.failed as f64),
+                ("{result=\"cancelled\"}".into(), c.cancelled as f64),
+                ("{result=\"unknown\"}".into(), c.unknown as f64),
                 ("{result=\"idle\"}".into(), c.idle_stopped as f64),
             ],
         );
