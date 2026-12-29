@@ -36,6 +36,11 @@ pub struct Capacity {
     pub load1: f64,
     /// Running runner containers on the host (ours and others of the label).
     pub runners: usize,
+    /// How many runners the host holds now: the running ones plus as many
+    /// more as memory, disk and CPU allow, at most `max_jobs`.
+    pub limit: usize,
+    /// What sets `limit`: "max_jobs", "memory", "disk" or "CPU".
+    pub limited_by: String,
     /// Why no job may start now, or None.
     pub blocked: Option<String>,
 }
@@ -205,8 +210,33 @@ pub async fn measure(cfg: &Config) -> Result<Capacity, String> {
     let disk_room = disk_free
         .saturating_sub(disk_promised)
         .saturating_sub(disk_reserve);
+    // How many more jobs fit by each resource; the smallest sets the limit.
+    let job_cpus: f64 = cfg.cpus.trim().parse().unwrap_or(1.0);
+    let cpu_room = (c.max_load * cpus as f64 - load1).max(0.0);
+    let more = [
+        ("memory", room / need.max(1)),
+        ("disk", disk_room / disk_job.max(1)),
+        ("CPU", (cpu_room / job_cpus.max(0.1)) as u64),
+    ];
+    let (by, fit) = more
+        .iter()
+        .min_by_key(|(_, n)| *n)
+        .copied()
+        .unwrap_or(("memory", 0));
+    let by_resources = names.len() + fit as usize;
+    let (limit, limited_by) = if cfg.max_jobs <= by_resources {
+        (cfg.max_jobs, "max_jobs".to_string())
+    } else {
+        (by_resources, by.to_string())
+    };
     let load = load1 / cpus.max(1) as f64;
-    let blocked = if disk_room < disk_job {
+    let blocked = if names.len() >= cfg.max_jobs {
+        Some(format!(
+            "max_jobs: {} runners run, the cap is {}",
+            names.len(),
+            cfg.max_jobs
+        ))
+    } else if disk_room < disk_job {
         Some(format!(
             "disk: {} free for jobs ({} free - {} for {} running jobs - {} reserve) < {} per job",
             gib(disk_room),
@@ -243,6 +273,8 @@ pub async fn measure(cfg: &Config) -> Result<Capacity, String> {
         cpus,
         load1,
         runners: names.len(),
+        limit,
+        limited_by,
         blocked,
     })
 }

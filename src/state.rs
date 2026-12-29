@@ -54,7 +54,10 @@ pub struct Counters {
 
 #[derive(Clone, Serialize)]
 pub struct State {
+    /// The live config: the loop reads it every pass, the limits API changes it.
     pub config: Config,
+    #[serde(skip)]
+    pub config_path: std::path::PathBuf,
     pub up_since: DateTime<Utc>,
     /// Repositories listed for the owners, and those whose workflows name the label.
     pub repos_listed: usize,
@@ -78,9 +81,10 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(config: Config) -> Self {
+    pub fn new(config: Config, config_path: std::path::PathBuf) -> Self {
         State {
             config,
+            config_path,
             up_since: Utc::now(),
             repos_listed: 0,
             repos: Vec::new(),
@@ -278,7 +282,7 @@ mod tests {
     #[test]
     fn metrics_count_busy_and_waiting_runners() {
         let cfg: Config = toml::from_str("owners = [\"a\"]\nlabel = \"x\"\nmax_jobs = 3").unwrap();
-        let mut s = State::new(cfg);
+        let mut s = State::new(cfg, Default::default());
         let runner = |job: Option<&str>| RunnerView {
             name: "x-r-1".into(),
             repo: "a/r".into(),
@@ -302,7 +306,7 @@ mod tests {
     #[test]
     fn events_keep_only_the_newest() {
         let cfg: Config = toml::from_str("owners = [\"a\"]\nlabel = \"x\"").unwrap();
-        let mut s = State::new(cfg);
+        let mut s = State::new(cfg, Default::default());
         for i in 0..EVENTS + 5 {
             s.log(false, format!("e{i}"));
         }
