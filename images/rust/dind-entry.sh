@@ -11,5 +11,8 @@ if [ "${DISPATCHER_DIND:-0}" = 1 ]; then
   # The /var/lib/docker volume keeps images and build cache between jobs, but
   # no container of an earlier job.
   left=$(docker ps -aq); [ -z "$left" ] || docker rm -f $left >/dev/null
+  # Keep the volume bounded: images unused for a week go, build cache over 20 GB goes.
+  docker image prune -af --filter until=168h >/dev/null 2>&1 || true
+  docker builder prune -f --keep-storage 20GB >/dev/null 2>&1 || true
 fi
 exec "$@"

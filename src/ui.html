@@ -122,7 +122,9 @@ function render(s) {
   const h = s.capacity;
   $("host").replaceChildren(...(h ? [
     meter("host memory used (total " + gib(h.mem_total) + ")", gib(h.mem_total - h.mem_available), 1 - h.mem_available / h.mem_total),
-    tile("promised to running jobs", gib(h.mem_promised)),
+    tile("memory promised to running jobs", gib(h.mem_promised)),
+    meter("disk used (total " + gib(h.disk_total) + ")", gib(h.disk_total - h.disk_free), 1 - h.disk_free / h.disk_total),
+    tile("disk promised to " + h.runners + " running jobs", gib(h.disk_promised)),
     meter("load (1 min) on " + h.cpus + " CPUs", h.load1.toFixed(1), h.load1 / h.cpus),
     tile("new job", h.blocked ? "no room" : "fits", h.blocked ? "warn" : "ok"),
   ] : [tile("host", "not measured yet")]));

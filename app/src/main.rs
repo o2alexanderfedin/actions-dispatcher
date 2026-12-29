@@ -39,6 +39,8 @@ struct State {
 struct Capacity {
     mem_total: u64,
     mem_available: u64,
+    disk_total: u64,
+    disk_free: u64,
     cpus: u32,
     load1: f64,
     blocked: Option<String>,
@@ -206,9 +208,11 @@ fn menu(state: &Option<State>, url: &str) -> Menu {
             ));
             if let Some(c) = &s.capacity {
                 info(format!(
-                    "host: {} of {} memory free · load {:.1} on {} CPUs",
+                    "host: {} of {} memory free · {} of {} disk free · load {:.1} on {} CPUs",
                     gib(c.mem_available),
                     gib(c.mem_total),
+                    gib(c.disk_free),
+                    gib(c.disk_total),
                     c.load1,
                     c.cpus
                 ));

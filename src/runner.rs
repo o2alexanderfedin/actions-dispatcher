@@ -2,7 +2,8 @@
 //!
 //! The job sees no file of this Mac, no login and no Docker socket: the
 //! container has only the runner image and the job files, and it is removed
-//! when the job ends (`--rm`). A job of a nested kind runs privileged, with
+//! when the job ends (`--rm`). A restart of the dispatcher leaves running
+//! runners alone and adopts them again from their container labels. A job of a nested kind runs privileged, with
 //! its own Docker engine and /dev/fuse: that is root on the Docker host, so
 //! only the owners' repositories, and no pull request from a fork, get a
 //! runner.
@@ -18,9 +19,17 @@ use crate::{
     state::RunnerView,
 };
 
+/// Docker label with the runner's view, so a restarted dispatcher can adopt it.
+const META: &str = "actions-dispatcher.runner";
+/// The exit code of an adopted runner, which the new dispatcher cannot see.
+pub const EXIT_UNKNOWN: i32 = i32::MIN;
+
 pub struct Runner {
     pub view: RunnerView,
-    child: Child,
+    /// The `docker run` this dispatcher started; None for an adopted runner.
+    child: Option<Child>,
+    /// Set when an adopted runner's container is gone.
+    gone: bool,
     logfile: PathBuf,
 }
 
@@ -44,6 +53,18 @@ impl Runner {
             _ => "-".to_string(),
         };
         let jit = github::generate_jitconfig(cfg, repo, &name, kind).await?;
+        let view = RunnerView {
+            name: name.clone(),
+            repo: repo.into(),
+            kind: kind.into(),
+            slot,
+            image: image.clone(),
+            cache_group: group.clone(),
+            runner_id: jit.runner_id,
+            started,
+            job: None,
+        };
+        let meta = serde_json::to_string(&view).map_err(|e| e.to_string())?;
 
         let mut args: Vec<String> = [
             "run",
@@ -52,6 +73,8 @@ impl Runner {
             &name,
             "--label",
             config::CONTAINER_TAG,
+            "--label",
+            &format!("{META}={meta}"),
         ]
         .map(String::from)
         .to_vec();
@@ -100,34 +123,28 @@ impl Runner {
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
-            .process_group(0) // a stop of the dispatcher does not kill it; stop() does
+            // Its own process group: a stop of the dispatcher leaves it running.
+            .process_group(0)
             .spawn()
             .map_err(|e| format!("docker run: {e}"))?;
-        let view = RunnerView {
-            name,
-            repo: repo.into(),
-            kind: kind.into(),
-            slot,
-            image,
-            cache_group: group,
-            runner_id: jit.runner_id,
-            started,
-            job: None,
-        };
         Ok(Runner {
             view,
-            child,
+            child: Some(child),
+            gone: false,
             logfile,
         })
     }
 
-    /// The exit code once the container ended.
+    /// The exit code once the container ended (EXIT_UNKNOWN for an adopted runner).
     pub fn exited(&mut self) -> Option<i32> {
-        self.child
-            .try_wait()
-            .ok()
-            .flatten()
-            .map(|s| s.code().unwrap_or(-1))
+        match &mut self.child {
+            Some(child) => child
+                .try_wait()
+                .ok()
+                .flatten()
+                .map(|s| s.code().unwrap_or(-1)),
+            None => self.gone.then_some(EXIT_UNKNOWN),
+        }
     }
 
     /// Reads the runner log for the job it took ("Running job: NAME").
@@ -146,35 +163,85 @@ impl Runner {
             .args(["rm", "-f", &self.view.name])
             .output();
         let _ = tokio::time::timeout(Duration::from_secs(60), rm).await;
-        let _ = tokio::time::timeout(Duration::from_secs(30), self.child.wait()).await;
+        if let Some(child) = &mut self.child {
+            let _ = tokio::time::timeout(Duration::from_secs(30), child.wait()).await;
+        }
         // A JIT runner removes itself after its job; this is for one that got none.
         let _ = github::delete_runner(&self.view.repo, self.view.runner_id).await;
     }
 }
 
-/// Removes the containers of an earlier dispatcher process (only ours: by label).
-pub async fn remove_leftovers() -> usize {
-    let filter = format!("label={}", config::CONTAINER_TAG);
-    let Ok(out) = Command::new("docker")
-        .args(["ps", "-aq", "--filter", &filter])
-        .output()
-        .await
-    else {
-        return 0;
-    };
-    let ids: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .map(String::from)
-        .collect();
-    if !ids.is_empty() {
-        let _ = Command::new("docker")
-            .arg("rm")
-            .arg("-f")
-            .args(&ids)
-            .output()
-            .await;
+async fn docker(args: &[&str]) -> String {
+    let run = Command::new("docker")
+        .args(args)
+        .stdin(Stdio::null())
+        .output();
+    match tokio::time::timeout(Duration::from_secs(60), run).await {
+        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
     }
-    ids.len()
+}
+
+/// Takes over the running runners of an earlier dispatcher process (only
+/// ours: by label) and removes our containers that do not run. Returns the
+/// adopted runners and the number removed.
+pub async fn adopt(cfg: &Config) -> (Vec<Runner>, usize) {
+    let filter = format!("label={}", config::CONTAINER_TAG);
+    let format = format!("{{{{.Names}}}}\t{{{{.State}}}}\t{{{{.Label \"{META}\"}}}}");
+    let mut adopted = Vec::new();
+    let mut remove = Vec::new();
+    for line in docker(&["ps", "-a", "--filter", &filter, "--format", &format])
+        .await
+        .lines()
+    {
+        let mut cols = line.splitn(3, '\t');
+        let (name, state, meta) = (
+            cols.next().unwrap_or(""),
+            cols.next().unwrap_or(""),
+            cols.next().unwrap_or(""),
+        );
+        match serde_json::from_str::<RunnerView>(meta) {
+            Ok(view) if state == "running" && view.name == name => adopted.push(Runner {
+                logfile: cfg.runs_dir().join(format!("{name}.log")),
+                view,
+                child: None,
+                gone: false,
+            }),
+            // A running job without metadata (an older dispatcher) ends by itself.
+            _ if state == "running" => {}
+            _ if !name.is_empty() => remove.push(name.to_string()),
+            _ => {}
+        }
+    }
+    if !remove.is_empty() {
+        let mut args = vec!["rm", "-f"];
+        args.extend(remove.iter().map(String::as_str));
+        docker(&args).await;
+    }
+    (adopted, remove.len())
+}
+
+/// Marks adopted runners whose container is gone (one `docker ps` for all).
+pub async fn check_adopted(runners: &mut [Runner]) {
+    if runners.iter().all(|r| r.child.is_some()) {
+        return;
+    }
+    let filter = format!("label={}", config::CONTAINER_TAG);
+    let out = docker(&["ps", "--filter", &filter, "--format", "{{.Names}}"]).await;
+    if out.trim().is_empty() && runners.iter().any(|r| r.child.is_none()) {
+        // An empty answer may be a failed call: check that Docker answers.
+        if docker(&["version", "--format", "{{.Server.Version}}"])
+            .await
+            .trim()
+            .is_empty()
+        {
+            return;
+        }
+    }
+    let alive: Vec<&str> = out.lines().collect();
+    for r in runners.iter_mut().filter(|r| r.child.is_none()) {
+        r.gone = !alive.contains(&r.view.name.as_str());
+    }
 }
 
 /// Keeps the newest 100 runner logs.
