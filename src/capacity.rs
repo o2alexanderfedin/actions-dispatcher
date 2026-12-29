@@ -1,13 +1,19 @@
 //! Whether the Docker host has room for one more job, measured, not counted.
 //!
-//! A job may start when
-//! - the host's available memory, less what our running runners may still
-//!   grow into (their limit minus their use), less `reserve_memory`, is at
-//!   least the job's memory limit, and
-//! - the 1-minute load per CPU is below `max_load`.
+//! The runners are the running containers named `<label>-*`: ours, and any
+//! other runner of the same label on this host. A job may start when
+//! - memory: the host's available memory, less what the runners may still
+//!   grow into (their limit minus their use), less `reserve_memory`, holds
+//!   the job's `memory`;
+//! - disk: the free disk, less `disk_per_job` for each runner (a running job
+//!   may still fill its budget), less `reserve_disk`, holds one more
+//!   `disk_per_job`. The free disk is the smaller of the Docker data disk and
+//!   the disk of the state folder (on macOS the Docker VM's disk image lives
+//!   on the Mac's disk);
+//! - CPU: the 1-minute load per CPU is below `max_load`.
 //!
 //! Other containers and VMs on the same host are seen through the host's
-//! available memory and load, so the dispatcher leaves room for them.
+//! available memory, disk and load, so the dispatcher leaves room for them.
 
 use std::{process::Stdio, time::Duration};
 
@@ -20,10 +26,16 @@ use crate::config::Config;
 pub struct Capacity {
     pub mem_total: u64,
     pub mem_available: u64,
-    /// Memory our runners may still take: the sum of limit minus use.
+    /// Memory the runners may still take: the sum of limit minus use.
     pub mem_promised: u64,
+    pub disk_total: u64,
+    pub disk_free: u64,
+    /// Disk the running jobs may still fill: `disk_per_job` per runner.
+    pub disk_promised: u64,
     pub cpus: u32,
     pub load1: f64,
+    /// Running runner containers on the host (ours and others of the label).
+    pub runners: usize,
     /// Why no job may start now, or None.
     pub blocked: Option<String>,
 }
@@ -49,7 +61,7 @@ pub fn gib(bytes: u64) -> String {
 
 async fn output(cmd: &mut Command) -> Result<String, String> {
     cmd.stdin(Stdio::null()).kill_on_drop(true);
-    let out = timeout(Duration::from_secs(60), cmd.output())
+    let out = timeout(Duration::from_secs(30), cmd.output())
         .await
         .map_err(|_| "timed out".to_string())?
         .map_err(|e| e.to_string())?;
@@ -63,24 +75,71 @@ async fn output(cmd: &mut Command) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Measures the Docker host. `runners` are the names of our running runner
-/// containers.
-pub async fn measure(cfg: &Config, runners: &[String]) -> Result<Capacity, String> {
-    // A throwaway container sees the host's (VM's) memory, load and CPUs.
-    let probe = output(Command::new("docker").args([
+/// The probe: a small long-running container that sees the host's (the
+/// VM's) memory, load, CPUs and Docker disk. `docker exec` into it is fast
+/// and leaves nothing behind.
+const PROBE: &str = "actions-dispatcher-probe";
+const PROBE_SCRIPT: &str = "cat /proc/meminfo; echo LOAD $(cat /proc/loadavg); \
+    echo DISK $(df -Pk / | tail -1); echo CPUS $(nproc)";
+
+async fn probe(cfg: &Config) -> Result<String, String> {
+    let exec = || async {
+        output(Command::new("docker").args(["exec", PROBE, "sh", "-c", PROBE_SCRIPT])).await
+    };
+    if let Ok(out) = exec().await {
+        return Ok(out);
+    }
+    let _ = output(Command::new("docker").args(["rm", "-f", PROBE])).await;
+    output(Command::new("docker").args([
         "run",
-        "--rm",
-        "--pull=never",
+        "-d",
+        "--name",
+        PROBE,
+        "--restart",
+        "unless-stopped",
         "--network",
         "none",
+        "--memory",
+        "64m",
+        "--cpus",
+        "0.1",
+        "--label",
+        "actions-dispatcher.probe=1",
+        "--pull=never",
         "--entrypoint",
-        "sh",
+        "sleep",
         &cfg.image,
-        "-c",
-        "cat /proc/meminfo /proc/loadavg; nproc",
+        "infinity",
     ]))
     .await
-    .map_err(|e| format!("host probe: {e}"))?;
+    .map_err(|e| format!("host probe: start: {e}"))?;
+    exec().await.map_err(|e| format!("host probe: {e}"))
+}
+
+/// `df -Pk` row -> (total, available) bytes.
+fn df_row(row: &str) -> Option<(u64, u64)> {
+    let cols: Vec<&str> = row.split_whitespace().collect();
+    let kb = |i: usize| cols.get(i)?.parse::<u64>().ok().map(|v| v * 1024);
+    Some((kb(1)?, kb(3)?))
+}
+
+/// Free disk where the state folder is (the Mac's disk on macOS).
+async fn local_disk(cfg: &Config) -> Option<(u64, u64)> {
+    let out = output(Command::new("df").arg("-Pk").arg(&cfg.state_dir))
+        .await
+        .ok()?;
+    df_row(out.lines().last()?)
+}
+
+/// Measures the Docker host.
+pub async fn measure(cfg: &Config) -> Result<Capacity, String> {
+    let probe = probe(cfg).await?;
+    let line = |tag: &str| {
+        probe
+            .lines()
+            .find_map(|l| l.strip_prefix(tag))
+            .map(str::trim)
+    };
     let field = |name: &str| {
         probe
             .lines()
@@ -91,25 +150,39 @@ pub async fn measure(cfg: &Config, runners: &[String]) -> Result<Capacity, Strin
     };
     let mem_total = field("MemTotal:").ok_or("host probe: no MemTotal")?;
     let mem_available = field("MemAvailable:").ok_or("host probe: no MemAvailable")?;
-    let mut tail = probe.lines().rev();
-    let cpus: u32 = tail
-        .next()
-        .and_then(|l| l.trim().parse().ok())
-        .ok_or("host probe: no nproc")?;
-    let load1: f64 = tail
-        .next()
-        .and_then(|l| l.split_whitespace().next())
+    let cpus: u32 = line("CPUS ")
         .and_then(|v| v.parse().ok())
-        .ok_or("host probe: no loadavg")?;
+        .ok_or("host probe: no CPUs")?;
+    let load1: f64 = line("LOAD ")
+        .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        .ok_or("host probe: no load")?;
+    let (mut disk_total, mut disk_free) = line("DISK ")
+        .and_then(df_row)
+        .ok_or("host probe: no disk")?;
+    if let Some((total, free)) = local_disk(cfg).await
+        && free < disk_free
+    {
+        (disk_total, disk_free) = (total, free);
+    }
 
+    // The runners on the host: ours and any other of the same label.
+    let names = output(Command::new("docker").args([
+        "ps",
+        "--filter",
+        &format!("name=^{}-", cfg.label),
+        "--format",
+        "{{.Names}}",
+    ]))
+    .await
+    .map_err(|e| format!("list runners: {e}"))?;
+    let names: Vec<&str> = names.lines().filter(|n| !n.is_empty()).collect();
     let mut mem_promised = 0;
-    if !runners.is_empty() {
+    if !names.is_empty() {
         let mut cmd = Command::new("docker");
         cmd.args(["stats", "--no-stream", "--format", "{{.MemUsage}}"])
-            .args(runners);
+            .args(&names);
         // A runner that just ended has no stats; that only makes the estimate safer.
-        let stats = output(&mut cmd).await.unwrap_or_default();
-        for line in stats.lines() {
+        for line in output(&mut cmd).await.unwrap_or_default().lines() {
             if let Some((used, limit)) = line.split_once('/') {
                 let (used, limit) = (
                     parse_bytes(used).unwrap_or(0),
@@ -120,13 +193,30 @@ pub async fn measure(cfg: &Config, runners: &[String]) -> Result<Capacity, Strin
         }
     }
 
+    let c = &cfg.capacity;
     let need = parse_bytes(&cfg.memory).unwrap_or(0);
-    let reserve = parse_bytes(&cfg.capacity.reserve_memory).unwrap_or(0);
+    let reserve = parse_bytes(&c.reserve_memory).unwrap_or(0);
     let room = mem_available
         .saturating_sub(mem_promised)
         .saturating_sub(reserve);
+    let disk_job = parse_bytes(&c.disk_per_job).unwrap_or(0);
+    let disk_reserve = parse_bytes(&c.reserve_disk).unwrap_or(0);
+    let disk_promised = disk_job * names.len() as u64;
+    let disk_room = disk_free
+        .saturating_sub(disk_promised)
+        .saturating_sub(disk_reserve);
     let load = load1 / cpus.max(1) as f64;
-    let blocked = if room < need {
+    let blocked = if disk_room < disk_job {
+        Some(format!(
+            "disk: {} free for jobs ({} free - {} for {} running jobs - {} reserve) < {} per job",
+            gib(disk_room),
+            gib(disk_free),
+            gib(disk_promised),
+            names.len(),
+            gib(disk_reserve),
+            gib(disk_job)
+        ))
+    } else if room < need {
         Some(format!(
             "memory: {} free for jobs ({} available - {} promised to running jobs - {} reserve) < {} per job",
             gib(room),
@@ -135,10 +225,10 @@ pub async fn measure(cfg: &Config, runners: &[String]) -> Result<Capacity, Strin
             gib(reserve),
             gib(need)
         ))
-    } else if load >= cfg.capacity.max_load {
+    } else if load >= c.max_load {
         Some(format!(
             "CPU: load {load1:.1} on {cpus} CPUs = {load:.2} per CPU >= {}",
-            cfg.capacity.max_load
+            c.max_load
         ))
     } else {
         None
@@ -147,8 +237,12 @@ pub async fn measure(cfg: &Config, runners: &[String]) -> Result<Capacity, Strin
         mem_total,
         mem_available,
         mem_promised,
+        disk_total,
+        disk_free,
+        disk_promised,
         cpus,
         load1,
+        runners: names.len(),
         blocked,
     })
 }
@@ -166,5 +260,12 @@ mod tests {
         assert_eq!(parse_bytes("1024"), Some(1024));
         assert_eq!(parse_bytes("0B"), Some(0));
         assert_eq!(parse_bytes("lots"), None);
+    }
+
+    #[test]
+    fn df_rows_parse() {
+        let row = "overlay 580321280 278860384 301460896 49% /";
+        assert_eq!(df_row(row), Some((580_321_280 * 1024, 301_460_896 * 1024)));
+        assert_eq!(df_row("overlay x"), None);
     }
 }

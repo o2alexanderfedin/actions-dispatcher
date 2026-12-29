@@ -105,12 +105,25 @@ fn usage_error(msg: &str) -> ExitCode {
 }
 
 async fn run(cfg: Config, state: Shared, stopping: Arc<AtomicBool>) {
-    let left = runner::remove_leftovers().await;
-    if left > 0 {
+    // Runners of an earlier process keep their jobs: adopt them.
+    let (mut runners, removed) = runner::adopt(&cfg).await;
+    if removed > 0 {
         log(
             &state,
             false,
-            format!("removed {left} container(s) of an earlier run"),
+            format!("removed {removed} stopped container(s) of an earlier run"),
+        );
+    }
+    if !runners.is_empty() {
+        let names: Vec<&str> = runners.iter().map(|r| r.view.name.as_str()).collect();
+        log(
+            &state,
+            false,
+            format!(
+                "adopted {} running runner(s): {}",
+                names.len(),
+                names.join(", ")
+            ),
         );
     }
     // Refresh the plain image in the background: a pull can take minutes.
@@ -134,11 +147,10 @@ async fn run(cfg: Config, state: Shared, stopping: Arc<AtomicBool>) {
         ),
     );
 
-    let mut runners: Vec<Runner> = Vec::new();
     let mut discovery = Discovery::default();
     let mut rate_checked: Option<Instant> = None;
 
-    measure(&cfg, &state, &runners).await; // the host on the dashboard at once
+    measure(&cfg, &state).await; // the host on the dashboard at once
     while !stopping.load(Ordering::SeqCst) {
         let pass = Instant::now();
         discovery.pass(&cfg, &state).await;
@@ -151,7 +163,7 @@ async fn run(cfg: Config, state: Shared, stopping: Arc<AtomicBool>) {
         // Keep the capacity on the dashboard fresh even with an empty queue.
         let measured = state.lock().unwrap().capacity_at;
         if measured.is_none_or(|t| (Utc::now() - t).num_seconds() >= 60) {
-            measure(&cfg, &state, &runners).await;
+            measure(&cfg, &state).await;
         }
         if rate_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
             rate_checked = Some(Instant::now());
@@ -175,15 +187,13 @@ async fn run(cfg: Config, state: Shared, stopping: Arc<AtomicBool>) {
         }
     }
 
+    // Running jobs go on; the next dispatcher process adopts their runners.
     state.lock().unwrap().stopping = true;
-    log(&state, false, "dispatcher stops; ends its runners");
-    for mut r in runners {
-        r.stop().await;
-        state
-            .lock()
-            .unwrap()
-            .finish(r.view.clone(), "stopped".into());
-    }
+    log(
+        &state,
+        false,
+        format!("dispatcher stops; {} runner(s) keep running", runners.len()),
+    );
 }
 
 /// Repositories whose workflows are read at the same time.
@@ -288,26 +298,24 @@ impl Discovery {
 
 /// Ends runners whose container exited, and stops those that got no job in time.
 async fn reap(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>) {
+    runner::check_adopted(runners).await;
     let mut keep = Vec::new();
     for mut r in runners.drain(..) {
         r.refresh_job();
         if let Some(code) = r.exited() {
-            log(
-                state,
-                code != 0,
-                format!("end {} (exit {code})", r.view.name),
-            );
-            let mut s = state.lock().unwrap();
-            if code == 0 {
-                s.counters.ok += 1
-            } else {
-                s.counters.failed += 1
-            }
-            let result = if code == 0 {
-                "ok".into()
-            } else {
-                format!("failed (exit {code})")
+            let result = match code {
+                0 => "ok".to_string(),
+                runner::EXIT_UNKNOWN => "ended (adopted: exit unknown)".to_string(),
+                _ => format!("failed (exit {code})"),
             };
+            let failed = code != 0 && code != runner::EXIT_UNKNOWN;
+            log(state, failed, format!("end {}: {result}", r.view.name));
+            let mut s = state.lock().unwrap();
+            if failed {
+                s.counters.failed += 1
+            } else {
+                s.counters.ok += 1
+            }
             s.finish(r.view.clone(), result);
         } else if r.view.job.is_none()
             && (Utc::now() - r.view.started).num_seconds() as u64 > cfg.idle_limit_s
@@ -334,9 +342,8 @@ async fn reap(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>) {
 
 /// Measures the Docker host and keeps the result for the dashboard. Logs when
 /// the reason that blocks new jobs changes.
-async fn measure(cfg: &Config, state: &Shared, runners: &[Runner]) -> Option<capacity::Capacity> {
-    let names: Vec<String> = runners.iter().map(|r| r.view.name.clone()).collect();
-    let got = capacity::measure(cfg, &names).await;
+async fn measure(cfg: &Config, state: &Shared) -> Option<capacity::Capacity> {
+    let got = capacity::measure(cfg).await;
     let mut s = state.lock().unwrap();
     s.capacity_at = Some(Utc::now());
     match got {
@@ -396,7 +403,7 @@ async fn start(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>, repos: &
             *n -= 1;
             continue;
         }
-        let Some(room) = measure(cfg, state, runners).await else {
+        let Some(room) = measure(cfg, state).await else {
             return;
         };
         if let Some(why) = room.blocked {

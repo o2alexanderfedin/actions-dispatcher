@@ -71,6 +71,12 @@ pub struct Capacity {
     /// No job starts while the 1-minute load per CPU is at or above this.
     #[serde(default = "default_max_load")]
     pub max_load: f64,
+    /// The disk one job may fill (its container, /tmp included, and volumes).
+    #[serde(default = "default_disk_per_job")]
+    pub disk_per_job: String,
+    /// Disk to leave free on the Docker host for everything else.
+    #[serde(default = "default_reserve_disk")]
+    pub reserve_disk: String,
 }
 
 impl Default for Capacity {
@@ -78,6 +84,8 @@ impl Default for Capacity {
         Capacity {
             reserve_memory: default_reserve_memory(),
             max_load: default_max_load(),
+            disk_per_job: default_disk_per_job(),
+            reserve_disk: default_reserve_disk(),
         }
     }
 }
@@ -87,6 +95,12 @@ fn default_reserve_memory() -> String {
 }
 fn default_max_load() -> f64 {
     0.85
+}
+fn default_disk_per_job() -> String {
+    "80g".into()
+}
+fn default_reserve_disk() -> String {
+    "50g".into()
 }
 
 fn default_image() -> String {
@@ -144,6 +158,8 @@ impl Config {
         for (key, value) in [
             ("memory", &cfg.memory),
             ("capacity.reserve_memory", &cfg.capacity.reserve_memory),
+            ("capacity.disk_per_job", &cfg.capacity.disk_per_job),
+            ("capacity.reserve_disk", &cfg.capacity.reserve_disk),
         ] {
             if crate::capacity::parse_bytes(value).is_none() {
                 return Err(format!(

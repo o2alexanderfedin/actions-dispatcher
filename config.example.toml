@@ -14,11 +14,15 @@ label = "my-box"
 cpus = "4"
 memory = "6g"
 
-# How many jobs run at once follows the Docker host: a job starts only when
-# the host's available memory, less what running jobs may still grow into,
-# less reserve_memory, holds one more job's `memory`, and the 1-minute load
-# per CPU is below max_load. At most one job starts per poll, so each
-# decision sees the effect of the last. max_jobs is only a safety cap.
+# How many jobs run at once follows the Docker host. A job starts only when
+# - the host's available memory, less what running jobs may still grow into,
+#   less reserve_memory, holds one more job's `memory`;
+# - the free disk, less disk_per_job for each running job, less reserve_disk,
+#   holds one more disk_per_job;
+# - the 1-minute load per CPU is below max_load.
+# Running jobs are the containers named <label>-*. At most one job starts per
+# poll, so each decision sees the effect of the last. max_jobs is only a
+# safety cap.
 max_jobs = 16
 
 # The image of a job that names no kind.
@@ -40,6 +44,8 @@ listen = "127.0.0.1:8787"
 [capacity]
 reserve_memory = "2g"
 max_load = 0.85
+disk_per_job = "80g"
+reserve_disk = "50g"
 
 # Job kinds: a job that also names `label` runs in `image`. Build the images
 # with images/build.sh. `caches` are kept between jobs in Docker volumes, one

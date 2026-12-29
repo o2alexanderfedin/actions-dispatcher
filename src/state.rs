@@ -10,7 +10,7 @@ use crate::{capacity::Capacity, config::Config, github::QueuedJob, github::RateL
 const EVENTS: usize = 500;
 const FINISHED: usize = 200;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, serde::Deserialize)]
 pub struct RunnerView {
     pub name: String,
     pub repo: String,
@@ -21,6 +21,7 @@ pub struct RunnerView {
     pub runner_id: u64,
     pub started: DateTime<Utc>,
     /// The job it runs, once the runner took one.
+    #[serde(default)]
     pub job: Option<String>,
 }
 
