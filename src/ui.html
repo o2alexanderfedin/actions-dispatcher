@@ -193,9 +193,9 @@ function render(s) {
   $("host").replaceChildren(...(h ? [
     meter("runners possible now: " + h.limit + " (maximum " + c.max_jobs + ") · limited by " + h.limited_by, h.runners + " / " + h.limit, h.limit ? h.runners / h.limit : 1, h.runners >= h.limit ? "warn" : ""),
     meter("memory used on the host (of " + gib(h.mem_total) + ")", gib(h.mem_total - h.mem_available), 1 - h.mem_available / h.mem_total),
-    tile("memory kept for runners (their limits less their use)", gib(h.mem_promised)),
+    tile("memory kept for " + h.busy + " runners with a job (their limits less their use)", gib(h.mem_promised)),
     meter("disk used (of " + gib(h.disk_total) + ")", gib(h.disk_total - h.disk_free), 1 - h.disk_free / h.disk_total),
-    tile("disk kept for " + h.runners + " runners (disk per job for each)", gib(h.disk_promised)),
+    tile("disk kept for " + h.busy + " runners with a job (disk per job for each)", gib(h.disk_promised)),
     meter("CPU load (average of last minute) on " + h.cpus + " CPUs", h.load1.toFixed(1), h.load1 / h.cpus),
     tile("space for one more job", h.blocked ? "no" : "yes", h.blocked ? "warn" : "ok"),
   ] : [tile("host", "no measurement yet")]));

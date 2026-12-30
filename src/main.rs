@@ -406,7 +406,16 @@ async fn reap(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>) {
 /// Measures the Docker host and keeps the result for the dashboard. Logs when
 /// the reason that blocks new jobs changes.
 async fn measure(cfg: &Config, state: &Shared) -> Option<capacity::Capacity> {
-    let got = capacity::measure(cfg).await;
+    // Our runners exist for a waiting job: each counts in full even before
+    // it takes the job.
+    let ours: Vec<String> = state
+        .lock()
+        .unwrap()
+        .runners
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    let got = capacity::measure(cfg, &ours).await;
     let mut s = state.lock().unwrap();
     s.capacity_at = Some(Utc::now());
     match got {
