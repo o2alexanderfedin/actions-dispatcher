@@ -69,11 +69,15 @@ struct Capacity {
 struct Runner {
     repo: String,
     job: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
 }
 #[derive(Clone, Deserialize)]
 struct Queued {
     repo: String,
     name: String,
+    #[serde(default)]
+    title: String,
 }
 #[derive(Clone, Deserialize)]
 struct Counters {
@@ -226,6 +230,14 @@ fn title(state: &Option<State>) -> String {
     }
 }
 
+/// A run title cut to fit a menu line.
+fn short(title: &str) -> String {
+    match title.char_indices().nth(60) {
+        Some((i, _)) => format!("{}…", &title[..i]),
+        None => title.to_string(),
+    }
+}
+
 fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
@@ -268,18 +280,22 @@ fn menu(state: &Option<State>, url: &str) -> Menu {
                 info(d.clone());
             }
             for r in &busy {
-                info(format!(
-                    "    {} · {}",
-                    r.repo,
-                    r.job.as_deref().unwrap_or_default()
-                ));
+                let job = r.job.as_deref().unwrap_or_default();
+                info(match &r.title {
+                    Some(t) => format!("    {} · {} · {job}", r.repo, short(t)),
+                    None => format!("    {} · {job}", r.repo),
+                });
             }
             let waiting = s.runners.len() - busy.len();
             if waiting > 0 {
                 info(format!("    {waiting} runner(s) waiting for a job"));
             }
             for q in s.queued.iter().take(5) {
-                info(format!("    queued: {} · {}", q.repo, q.name));
+                info(if q.title.is_empty() {
+                    format!("    queued: {} · {}", q.repo, q.name)
+                } else {
+                    format!("    queued: {} · {} · {}", q.repo, short(&q.title), q.name)
+                });
             }
             let c = &s.counters;
             let errors = c.start_errors + c.github_errors;

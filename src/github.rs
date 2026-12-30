@@ -133,6 +133,9 @@ pub struct QueuedJob {
     pub repo: String,
     pub id: u64,
     pub name: String,
+    /// The run's title (the commit or pull request title) and workflow.
+    pub title: String,
+    pub workflow: String,
     pub url: String,
     /// The kind label, or "" for the plain image.
     pub kind: String,
@@ -180,6 +183,8 @@ pub async fn waiting_jobs(cfg: &Config, repo: &str) -> Result<Vec<QueuedJob>> {
                 repo: repo.into(),
                 id: j["id"].as_u64().unwrap_or_default(),
                 name: j["name"].as_str().unwrap_or_default().into(),
+                title: run["display_title"].as_str().unwrap_or_default().into(),
+                workflow: run["name"].as_str().unwrap_or_default().into(),
                 url: j["html_url"].as_str().unwrap_or_default().into(),
                 kind: labels
                     .iter()
@@ -247,6 +252,15 @@ pub async fn generate_jitconfig(
             .ok_or("jitconfig: no config")?
             .into(),
     })
+}
+
+/// A workflow run's title and page.
+pub async fn run_title(repo: &str, run_id: u64) -> Result<(String, String)> {
+    let run = api(&format!("repos/{repo}/actions/runs/{run_id}"), None, None).await?;
+    Ok((
+        run["display_title"].as_str().unwrap_or_default().into(),
+        run["html_url"].as_str().unwrap_or_default().into(),
+    ))
 }
 
 pub async fn delete_runner(repo: &str, id: u64) -> Result<()> {

@@ -128,6 +128,9 @@ async fn run(cfg: Config, state: Shared, stopping: Arc<AtomicBool>) {
         );
     }
     // On the dashboard at once: the first pass reads every repository first.
+    for r in &mut runners {
+        refresh(&state, r).await;
+    }
     state.lock().unwrap().runners = runners.iter().map(|r| r.view.clone()).collect();
     // Refresh the plain image in the background: a pull can take minutes.
     let (image, pulled) = (cfg.image.clone(), state.clone());
@@ -302,11 +305,26 @@ impl Discovery {
 }
 
 /// Ends runners whose container exited, and stops those that got no job in time.
+/// Reads the runner's job from its log, and the run's title from GitHub once
+/// (the log names only the job).
+async fn refresh(state: &Shared, r: &mut Runner) {
+    r.refresh_job();
+    if let (Some(id), None) = (r.view.run_id, &r.view.run_url) {
+        match github::run_title(&r.view.repo, id).await {
+            Ok((title, url)) => {
+                r.view.title = Some(title).filter(|t| !t.is_empty());
+                r.view.run_url = Some(url);
+            }
+            Err(e) => log(state, true, format!("run {id} of {}: {e}", r.view.repo)),
+        }
+    }
+}
+
 async fn reap(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>) {
     runner::check_adopted(runners).await;
     let mut keep = Vec::new();
     for mut r in runners.drain(..) {
-        r.refresh_job();
+        refresh(state, &mut r).await;
         if let Some(code) = r.exited() {
             r.refresh_job();
             let job = r.job_result();
