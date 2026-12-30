@@ -13,6 +13,10 @@ if [ "${DISPATCHER_DIND:-0}" = 1 ]; then
     sudo -n chmod 1777 /var/tmp/job-tmp
     sudo -n mount --bind /var/tmp/job-tmp /tmp
   fi
+  # A restarted container keeps the PID files of its last Docker engine, and
+  # in the new container those numbers can belong to other live processes:
+  # dockerd then refuses to start. No engine runs yet, so remove them.
+  sudo -n rm -f /var/run/docker.pid /var/run/docker/containerd/containerd.pid
   sudo -n /usr/local/bin/dind dockerd --group docker >/tmp/dockerd.log 2>&1 &
   for _ in $(seq 60); do docker info >/dev/null 2>&1 && break; sleep 1; done
   docker info --format 'nested Docker {{.ServerVersion}} ({{.Driver}})' || { cat /tmp/dockerd.log; exit 1; }
