@@ -23,7 +23,7 @@ memory = "6g"
 # Running jobs are the containers named <label>-*. At most one job starts per
 # poll, so each decision sees the effect of the last. max_jobs is only a
 # safety cap.
-max_jobs = 16
+max_jobs = 16 # 0 pauses: no new job starts, running jobs go on
 
 # The image of a job that names no kind.
 image = "ghcr.io/actions/actions-runner:latest"

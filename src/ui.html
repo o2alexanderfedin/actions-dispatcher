@@ -134,7 +134,7 @@ function meter(k, v, frac, cls = "") {
 }
 // The limits panel: one slider per limit; a change is sent when the slider is let go.
 const LIMITS = [
-  { key: "max_jobs", name: "Maximum runners", min: 1, max: 16, step: 1, unit: "", help: "the dispatcher never starts more runners than this, also when the host has free memory and disk" },
+  { key: "max_jobs", name: "Maximum runners (0 = pause)", min: 0, max: 16, step: 1, unit: "", help: "the dispatcher never starts more runners than this, also when the host has free memory and disk. At 0, no new job starts, and the jobs that run now go on" },
   { key: "memory", name: "Memory per job", min: 2, max: 32, step: 1, unit: "g", help: "the memory limit of each new runner container" },
   { key: "cpus", name: "CPUs per job", min: 1, max: 16, step: 1, unit: "", str: true, help: "the CPU limit of each new runner container" },
   { key: "disk_per_job", name: "Disk per job", min: 10, max: 200, step: 5, unit: "g", help: "the disk space that one job can fill. The dispatcher keeps this space free for each runner" },

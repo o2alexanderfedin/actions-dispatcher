@@ -168,8 +168,8 @@ impl Config {
                 ));
             }
         }
-        if cfg.max_jobs == 0 {
-            return Err(format!("{}: max_jobs must be at least 1", path.display()));
+        if cfg.max_jobs > 64 {
+            return Err(format!("{}: max_jobs must be 0 to 64", path.display()));
         }
         Ok(cfg)
     }

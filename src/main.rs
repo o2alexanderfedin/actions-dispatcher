@@ -464,8 +464,11 @@ async fn start(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>, repos: &
     }
     for job in waiting {
         if runners.len() >= cfg.max_jobs {
-            state.lock().unwrap().waiting_reason =
-                Some(format!("max_jobs: {} runners", cfg.max_jobs));
+            state.lock().unwrap().waiting_reason = Some(if cfg.max_jobs == 0 {
+                "paused: the maximum runners is 0".to_string()
+            } else {
+                format!("maximum runners: {}", cfg.max_jobs)
+            });
             return;
         }
         if let Some(n) = idle

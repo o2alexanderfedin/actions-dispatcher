@@ -426,9 +426,9 @@ fn limits_menu(l: &Limits) -> Submenu {
     let rows: [(&str, &str, &str, &[&str]); 7] = [
         (
             "max_jobs",
-            "Maximum runners",
+            "Maximum runners (0 = pause)",
             &max_jobs,
-            &["1", "2", "3", "4", "6", "8", "12", "16"],
+            &["0", "1", "2", "3", "4", "6", "8", "12", "16"],
         ),
         (
             "memory",

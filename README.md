@@ -119,7 +119,8 @@ and CPU count, and from `docker stats` how much more the running runners
 So the number of runners follows the host: the dashboard, `/metrics` and the
 menu bar app show the current limit (running runners plus as many more as
 memory, disk and CPU hold now) and which resource sets it. `max_jobs` only
-caps it.
+caps it; `max_jobs = 0` pauses the dispatcher: no new job starts, and
+running jobs go on.
 
 ### Changing limits while it runs
 

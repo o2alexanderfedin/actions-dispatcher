@@ -43,7 +43,7 @@ pub struct Capacity {
     /// How many runners the host holds now: the running ones plus as many
     /// more as memory, disk and CPU allow, at most `max_jobs`.
     pub limit: usize,
-    /// What sets `limit`: "max_jobs", "memory", "disk" or "CPU".
+    /// What sets `limit`: "max_jobs", "memory", "disk" or "CPU" (several on a tie).
     pub limited_by: String,
     /// Why no job may start now, or None.
     pub blocked: Option<String>,
@@ -272,7 +272,9 @@ pub async fn measure(cfg: &Config, ours: &[String]) -> Result<Capacity, String> 
     let load = load1 / cpus.max(1) as f64;
     // Every reason that holds, so a fix of one shows what still blocks.
     let mut reasons = Vec::new();
-    if names.len() >= cfg.max_jobs {
+    if cfg.max_jobs == 0 {
+        reasons.push("paused: the maximum runners is 0, so no new job starts".to_string());
+    } else if names.len() >= cfg.max_jobs {
         reasons.push(format!(
             "maximum runners: {} runners exist, and the maximum is {}",
             names.len(),
