@@ -44,9 +44,9 @@ impl Limits {
     /// Checks every given value; a bad one refuses the whole change.
     fn check(&self) -> Result<(), String> {
         if let Some(n) = self.max_jobs
-            && !(1..=64).contains(&n)
+            && n > 64
         {
-            return Err(format!("max_jobs {n}: must be 1 to 64"));
+            return Err(format!("max_jobs {n}: must be 0 to 64"));
         }
         if let Some(c) = &self.cpus {
             match c.trim().parse::<f64>() {
@@ -186,6 +186,16 @@ mod tests {
     }
 
     #[test]
+    fn zero_runners_pauses() {
+        let mut c = cfg();
+        let l = Limits {
+            max_jobs: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(l.apply(&mut c).unwrap(), ["max_jobs 4 -> 0"]);
+    }
+
+    #[test]
     fn a_bad_value_changes_nothing() {
         let mut c = cfg();
         let l = Limits {
@@ -197,7 +207,7 @@ mod tests {
         assert_eq!(c.max_jobs, 4);
         assert!(
             Limits {
-                max_jobs: Some(0),
+                max_jobs: Some(65),
                 ..Default::default()
             }
             .apply(&mut c)
