@@ -93,6 +93,16 @@ function table(head, rows, empty) {
 function tile(k, v, cls = "") { return el("div", { class: "tile" }, el("div", { class: "v " + cls }, String(v)), el("div", { class: "k" }, k)); }
 function logLink(name) { return el("button", { class: "link mono", on: () => openLog(name) }, name); }
 // The colour follows the verdict; the text says what happened.
+// A job as GitHub shows it: the run's title (a link to the run), then the
+// workflow and the job's own name.
+function jobCell(j, idle) {
+  const name = j.job || j.name;
+  if (!name) { return el("span", { class: "muted" }, idle); }
+  const title = j.title || name, url = j.run_url || j.url;
+  const head = url ? el("a", { href: url, target: "_blank", rel: "noreferrer" }, title) : el("span", {}, title);
+  const sub = [j.workflow, j.title ? name : null].filter(Boolean).join(" · ");
+  return el("div", {}, head, sub ? el("div", { class: "muted" }, sub) : "");
+}
 function result(f) { return el("span", { class: "pill " + ({ ok: "ok", failed: "bad", cancelled: "warn", unknown: "warn", idle: "warn" }[f.verdict] || "warn") }, f.result); }
 
 let logTimer = null;
@@ -205,13 +215,13 @@ function render(s) {
   );
   $("runners").replaceChildren(table(["slot", "runner", "repository", "kind", "job", "age", "cache group"],
     s.runners.map(r => [r.slot, logLink(r.name), r.repo, r.kind || "plain",
-      r.job ? el("span", { class: "busy" }, r.job) : el("span", { class: "muted" }, "waiting for a job"), ago(r.started), el("span", { class: "mono" }, r.cache_group)]),
+      jobCell(r, "waiting for a job"), ago(r.started), el("span", { class: "mono" }, r.cache_group)]),
     "No runner now."));
   $("queued").replaceChildren(table(["since", "repository", "job", "kind"],
-    s.queued.map(j => [ago(j.created_at), j.repo, j.url ? el("a", { href: j.url, target: "_blank", rel: "noreferrer" }, j.name) : j.name, j.kind || "plain"]),
+    s.queued.map(j => [ago(j.created_at), j.repo, jobCell(j, ""), j.kind || "plain"]),
     "No queued job."));
   $("finished").replaceChildren(table(["ended", "runner", "repository", "kind", "job", "took", "result"],
-    s.finished.slice().reverse().slice(0, 50).map(f => [time(f.ended), logLink(f.name), f.repo, f.kind || "plain", f.job || "",
+    s.finished.slice().reverse().slice(0, 50).map(f => [time(f.ended), logLink(f.name), f.repo, f.kind || "plain", jobCell(f, "no job"),
       ago(new Date(Date.now() - (new Date(f.ended) - new Date(f.started)))), result(f)]),
     "Nothing finished since the start."));
   $("events").replaceChildren(table(["time", "event"],

@@ -23,6 +23,16 @@ pub struct RunnerView {
     /// The job it runs, once the runner took one.
     #[serde(default)]
     pub job: Option<String>,
+    /// The workflow run of that job, from the runner log.
+    #[serde(default)]
+    pub run_id: Option<u64>,
+    #[serde(default)]
+    pub workflow: Option<String>,
+    /// The run's title on GitHub (the commit or pull request title) and its page.
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub run_url: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -301,6 +311,10 @@ mod tests {
             runner_id: 1,
             started: Utc::now(),
             job: job.map(String::from),
+            run_id: None,
+            workflow: None,
+            title: None,
+            run_url: None,
         };
         s.runners = vec![runner(Some("build")), runner(None)];
         s.counters.failed = 2;

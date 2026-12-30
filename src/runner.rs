@@ -63,6 +63,10 @@ impl Runner {
             runner_id: jit.runner_id,
             started,
             job: None,
+            run_id: None,
+            workflow: None,
+            title: None,
+            run_url: None,
         };
         let meta = serde_json::to_string(&view).map_err(|e| e.to_string())?;
 
@@ -147,15 +151,18 @@ impl Runner {
         }
     }
 
-    /// Reads the runner log for the job it took ("Running job: NAME").
+    /// Reads the runner log for the job it took ("Running job: NAME") and
+    /// the job's workflow run (the `github` context the worker logs).
     pub fn refresh_job(&mut self) {
-        if self.view.job.is_some() {
+        if self.view.job.is_some() && self.view.run_id.is_some() {
             return;
         }
         let text = fs::read_to_string(&self.logfile).unwrap_or_default();
         if let Some(rest) = text.split("Running job: ").nth(1) {
             self.view.job = Some(rest.lines().next().unwrap_or_default().trim().to_string());
         }
+        self.view.run_id = context_value(&text, "run_id").and_then(|v| v.parse().ok());
+        self.view.workflow = context_value(&text, "workflow");
     }
 
     /// The job's result as the runner logged it ("Succeeded", "Failed", ...),
@@ -283,6 +290,15 @@ pub fn prune_logs(cfg: &Config) {
     }
 }
 
+/// A value of the job's `github` context in the worker log, which writes
+/// it as `"k": "NAME",` and then `"v": "VALUE"` on a following line.
+fn context_value(log: &str, key: &str) -> Option<String> {
+    let after = log.split_once(&format!("\"k\": \"{key}\""))?.1;
+    let value = after.split_once("\"v\": \"")?.1;
+    let value = value.split_once('"')?.0;
+    (!value.is_empty()).then(|| value.to_string())
+}
+
 /// How a run ended, for the counters and the colour on the dashboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -328,6 +344,22 @@ pub fn outcome(job: Option<&str>, exit: i32) -> (Verdict, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_run_comes_from_the_worker_log() {
+        let log = r#"[WORKER] "k": "run_id",
+[WORKER] "v": "52627030255"
+[WORKER] },
+[WORKER] "k": "workflow",
+[WORKER] "v": "SliceVCS combined core qualification"
+"#;
+        assert_eq!(context_value(log, "run_id").as_deref(), Some("52627030255"));
+        assert_eq!(
+            context_value(log, "workflow").as_deref(),
+            Some("SliceVCS combined core qualification")
+        );
+        assert_eq!(context_value(log, "event_name"), None);
+    }
 
     #[test]
     fn the_job_result_decides_and_nothing_missing_counts_as_success() {
