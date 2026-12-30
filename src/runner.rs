@@ -321,16 +321,18 @@ pub fn outcome(job: Option<&str>, exit: i32) -> (Verdict, String) {
     };
     let mut text = match job {
         Some(j) => format!("job {}", j.to_lowercase()),
-        None => "job result unknown (none in the runner log)".to_string(),
+        None => "job result not known (it is not in the runner log)".to_string(),
     };
     let verdict = match exit {
         0 => verdict,
         EXIT_UNKNOWN => {
-            text.push_str(" · runner exit unknown (adopted)");
+            text.push_str(
+                " · runner exit code not known (runner of an earlier dispatcher process)",
+            );
             verdict
         }
         code => {
-            text.push_str(&format!(" · runner exit {code}"));
+            text.push_str(&format!(" · runner exit code {code}"));
             if verdict == Verdict::Succeeded {
                 Verdict::Failed
             } else {
@@ -380,18 +382,18 @@ mod tests {
         // A runner that exits badly is named, and a success with it is a failure.
         assert_eq!(
             outcome(Some("Succeeded"), 2),
-            (Verdict::Failed, "job succeeded · runner exit 2".into())
+            (Verdict::Failed, "job succeeded · runner exit code 2".into())
         );
         assert_eq!(
             outcome(None, 137),
             (
                 Verdict::Unknown,
-                "job result unknown (none in the runner log) · runner exit 137".into()
+                "job result not known (it is not in the runner log) · runner exit code 137".into()
             )
         );
         assert_eq!(
             outcome(Some("Failed"), EXIT_UNKNOWN).1,
-            "job failed · runner exit unknown (adopted)"
+            "job failed · runner exit code not known (runner of an earlier dispatcher process)"
         );
     }
 }

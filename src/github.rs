@@ -93,14 +93,18 @@ pub async fn list_repos(cfg: &Config) -> Result<BTreeMap<String, String>> {
 
 /// True when a workflow file of the repository names the label.
 pub async fn uses_label(repo: &str, label: &str) -> Result<bool> {
-    let Ok(files) = api(
+    let files = match api(
         &format!("repos/{repo}/contents/.github/workflows"),
         None,
         None,
     )
     .await
-    else {
-        return Ok(false); // no workflow folder
+    {
+        Ok(files) => files,
+        // No workflow folder. Any other error is no answer: the caller keeps
+        // what it knew, so a network error does not drop a repository.
+        Err(e) if not_found(&e) => return Ok(false),
+        Err(e) => return Err(e),
     };
     for f in files.as_array().into_iter().flatten() {
         let (Some(name), Some(path)) = (f["name"].as_str(), f["path"].as_str()) else {
@@ -116,14 +120,19 @@ pub async fn uses_label(repo: &str, label: &str) -> Result<bool> {
             "Accept: application/vnd.github.raw",
             url.as_str(),
         ];
-        let text = gh_raw(&args, None, Duration::from_secs(60))
-            .await
-            .unwrap_or_default();
-        if text.contains(label) {
+        if gh_raw(&args, None, Duration::from_secs(60))
+            .await?
+            .contains(label)
+        {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether a gh error is GitHub's "404 Not Found".
+fn not_found(error: &str) -> bool {
+    error.contains("HTTP 404")
 }
 
 /// A queued job that asks for the label.
@@ -289,4 +298,22 @@ pub async fn rate_limit() -> Result<RateLimit> {
         remaining: core["remaining"].as_u64().unwrap_or_default(),
         reset: core["reset"].as_i64().unwrap_or_default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_404_means_no_workflows() {
+        assert!(not_found(
+            "gh api repos/a/b/contents/.github/workflows: Not Found (HTTP 404)"
+        ));
+        assert!(!not_found(
+            "gh api repos/a/b/contents/.github/workflows: error connecting to api.github.com"
+        ));
+        assert!(!not_found(
+            "gh api repos/a/b/contents/.github/workflows: timed out"
+        ));
+    }
 }

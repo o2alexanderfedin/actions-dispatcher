@@ -153,7 +153,8 @@ async fn run(cfg: Config, state: Shared, stopping: Arc<AtomicBool>) {
         ),
     );
 
-    let mut discovery = Discovery::default();
+    let mut discovery = Discovery::load(&cfg);
+    state.lock().unwrap().repos = discovery.repos.iter().cloned().collect();
     let mut rate_checked: Option<Instant> = None;
 
     measure(&cfg, &state).await; // the host on the dashboard at once
@@ -161,13 +162,14 @@ async fn run(cfg: Config, state: Shared, stopping: Arc<AtomicBool>) {
         let pass = Instant::now();
         // The limits may have changed through the web UI, the app or the API.
         let cfg = state.lock().unwrap().config.clone();
-        discovery.pass(&cfg, &state).await;
+        // Poll the known repositories first: discovery may take minutes.
         reap(&cfg, &state, &mut runners).await;
         if !discovery.repos.is_empty() {
             start(&cfg, &state, &mut runners, &discovery.repos).await;
         } else {
             state.lock().unwrap().queued.clear();
         }
+        discovery.pass(&cfg, &state).await;
         // Keep the capacity on the dashboard fresh even with an empty queue.
         let measured = state.lock().unwrap().capacity_at;
         if measured.is_none_or(|t| (Utc::now() - t).num_seconds() >= 60) {
@@ -210,15 +212,41 @@ const DISCOVERY_READERS: usize = 8;
 /// Which repositories name the label. A workflow change is a push: the
 /// workflows of a repository are read again only when its push time changed,
 /// and, as a safety net, a few more repositories per pass in turn, so each one
-/// is read again about once per `discover_s`.
-#[derive(Default)]
+/// is read again about once per `discover_s`. Kept in the state folder, so a
+/// restart polls the known repositories at once and reads again only what was
+/// pushed since.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Discovery {
     repos: BTreeSet<String>,
     pushed: BTreeMap<String, String>,
+    #[serde(skip)]
     turn: usize,
 }
 
 impl Discovery {
+    fn file(cfg: &Config) -> std::path::PathBuf {
+        cfg.state_dir.join("discovery.json")
+    }
+
+    /// The last saved discovery, or an empty one.
+    fn load(cfg: &Config) -> Discovery {
+        std::fs::read_to_string(Self::file(cfg))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, cfg: &Config, state: &Shared) {
+        let (file, tmp) = (Self::file(cfg), cfg.state_dir.join("discovery.json.new"));
+        let saved = serde_json::to_string(self)
+            .map_err(|e| e.to_string())
+            .and_then(|t| std::fs::write(&tmp, t).map_err(|e| e.to_string()))
+            .and_then(|()| std::fs::rename(&tmp, &file).map_err(|e| e.to_string()));
+        if let Err(e) = saved {
+            log(state, true, format!("{}: {e}", file.display()));
+        }
+    }
+
     async fn pass(&mut self, cfg: &Config, state: &Shared) {
         let listed = match github::list_repos(cfg).await {
             Ok(l) => l,
@@ -267,8 +295,9 @@ impl Discovery {
             };
             done += 1;
             if total > 20 {
-                state.lock().unwrap().discovering =
-                    Some(format!("reading workflows: {done} of {total} repositories"));
+                state.lock().unwrap().discovering = Some(format!(
+                    "workflow check: {done} of {total} repositories done"
+                ));
             }
             match uses {
                 Ok(true) => drop(new.insert(name.clone())),
@@ -297,6 +326,9 @@ impl Discovery {
             );
             self.repos = new;
         }
+        if done > 0 {
+            self.save(cfg, state);
+        }
         let mut s = state.lock().unwrap();
         s.discovering = None;
         s.repos_listed = listed.len();
@@ -304,7 +336,6 @@ impl Discovery {
     }
 }
 
-/// Ends runners whose container exited, and stops those that got no job in time.
 /// Reads the runner's job from its log, and the run's title from GitHub once
 /// (the log names only the job).
 async fn refresh(state: &Shared, r: &mut Runner) {
@@ -320,6 +351,7 @@ async fn refresh(state: &Shared, r: &mut Runner) {
     }
 }
 
+/// Ends runners whose container exited, and stops those that got no job in time.
 async fn reap(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>) {
     runner::check_adopted(runners).await;
     let mut keep = Vec::new();
@@ -355,14 +387,14 @@ async fn reap(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>) {
                 state,
                 false,
                 format!(
-                    "idle {}: no job in {} s, stop",
+                    "remove {}: it got no job in {} s",
                     r.view.name, cfg.idle_limit_s
                 ),
             );
             r.stop().await;
             let mut s = state.lock().unwrap();
             s.counters.idle_stopped += 1;
-            s.finish(r.view.clone(), "idle: no job came".into(), "idle");
+            s.finish(r.view.clone(), "removed: got no job".into(), "idle");
         } else {
             keep.push(r);
         }
@@ -382,8 +414,8 @@ async fn measure(cfg: &Config, state: &Shared) -> Option<capacity::Capacity> {
             let before = s.capacity.as_ref().and_then(|c| c.blocked.clone());
             if c.blocked != before {
                 match &c.blocked {
-                    Some(why) => s.log(false, format!("no new job: {why}")),
-                    None if before.is_some() => s.log(false, "room for a new job again"),
+                    Some(why) => s.log(false, format!("no new job can start. {why}")),
+                    None if before.is_some() => s.log(false, "a new job can start again"),
                     None => {}
                 }
             }
