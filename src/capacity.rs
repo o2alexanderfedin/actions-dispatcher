@@ -4,9 +4,11 @@
 //! other runner of the same label on this host. A job may start when
 //! - memory: the host's available memory, less what the runners may still
 //!   grow into (their limit minus their use), less `reserve_memory`, holds
-//!   the job's `memory`;
-//! - disk: the free disk, less `disk_per_job` for each runner (a running job
-//!   may still fill its budget), less `reserve_disk`, holds one more
+//!   the job's `memory`. A runner of another dispatcher (or a permanent one)
+//!   without a job counts only at its use: this dispatcher's runners exist
+//!   for a waiting job and always count in full;
+//! - disk: the free disk, less `disk_per_job` for each runner with a job (a
+//!   running job may still fill its budget), less `reserve_disk`, holds one more
 //!   `disk_per_job`. The free disk is the smaller of the Docker data disk and
 //!   the disk of the state folder (on macOS the Docker VM's disk image lives
 //!   on the Mac's disk);
@@ -36,6 +38,8 @@ pub struct Capacity {
     pub load1: f64,
     /// Running runner containers on the host (ours and others of the label).
     pub runners: usize,
+    /// Those of them that run a job now.
+    pub busy: usize,
     /// How many runners the host holds now: the running ones plus as many
     /// more as memory, disk and CPU allow, at most `max_jobs`.
     pub limit: usize,
@@ -87,6 +91,28 @@ const PROBE: &str = "actions-dispatcher-probe";
 const PROBE_SCRIPT: &str = "cat /proc/meminfo; echo LOAD $(cat /proc/loadavg); \
     echo DISK $(df -Pk / | tail -1); echo CPUS $(nproc)";
 
+/// Whether a runner container runs a job: the runner starts a `Runner.Worker`
+/// process for each job. When the check fails, the answer is yes, which only
+/// makes the estimate safer.
+async fn has_job(container: &str) -> bool {
+    let check = Command::new("docker")
+        .args(["exec", container, "pgrep", "-x", "Runner.Worker"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    // pgrep exits with 1 when no process has that exact name.
+    !matches!(timeout(Duration::from_secs(30), check).await, Ok(Ok(s)) if s.code() == Some(1))
+}
+
+/// The memory a runner may still take. A runner with a job may grow to its
+/// limit; one without a job is counted at its use, which the host's available
+/// memory already shows, so nothing more.
+fn promised(used: u64, limit: u64, job: bool) -> u64 {
+    if job { limit.saturating_sub(used) } else { 0 }
+}
+
 async fn probe(cfg: &Config) -> Result<String, String> {
     let exec = || async {
         output(Command::new("docker").args(["exec", PROBE, "sh", "-c", PROBE_SCRIPT])).await
@@ -136,8 +162,8 @@ async fn local_disk(cfg: &Config) -> Option<(u64, u64)> {
     df_row(out.lines().last()?)
 }
 
-/// Measures the Docker host.
-pub async fn measure(cfg: &Config) -> Result<Capacity, String> {
+/// Measures the Docker host. `ours` are the runners this dispatcher started.
+pub async fn measure(cfg: &Config, ours: &[String]) -> Result<Capacity, String> {
     let probe = probe(cfg).await?;
     let line = |tag: &str| {
         probe
@@ -181,32 +207,43 @@ pub async fn measure(cfg: &Config) -> Result<Capacity, String> {
     .await
     .map_err(|e| format!("list runners: {e}"))?;
     let names: Vec<&str> = names.lines().filter(|n| !n.is_empty()).collect();
+    let disk_job = parse_bytes(&cfg.capacity.disk_per_job).unwrap_or(0);
+    let mut busy = 0;
     let mut mem_promised = 0;
     if !names.is_empty() {
         let mut cmd = Command::new("docker");
-        cmd.args(["stats", "--no-stream", "--format", "{{.MemUsage}}"])
-            .args(&names);
+        cmd.args([
+            "stats",
+            "--no-stream",
+            "--format",
+            "{{.Name}} {{.MemUsage}}",
+        ])
+        .args(&names);
         // A runner that just ended has no stats; that only makes the estimate safer.
         for line in output(&mut cmd).await.unwrap_or_default().lines() {
-            if let Some((used, limit)) = line.split_once('/') {
-                let (used, limit) = (
-                    parse_bytes(used).unwrap_or(0),
-                    parse_bytes(limit).unwrap_or(0),
-                );
-                mem_promised += limit.saturating_sub(used);
-            }
+            let Some((name, usage)) = line.split_once(' ') else {
+                continue;
+            };
+            let Some((used, limit)) = usage.split_once('/') else {
+                continue;
+            };
+            let job = ours.iter().any(|o| o == name) || has_job(name).await;
+            busy += usize::from(job);
+            let (used, limit) = (
+                parse_bytes(used).unwrap_or(0),
+                parse_bytes(limit).unwrap_or(0),
+            );
+            mem_promised += promised(used, limit, job);
         }
     }
-
     let c = &cfg.capacity;
     let need = parse_bytes(&cfg.memory).unwrap_or(0);
     let reserve = parse_bytes(&c.reserve_memory).unwrap_or(0);
     let room = mem_available
         .saturating_sub(mem_promised)
         .saturating_sub(reserve);
-    let disk_job = parse_bytes(&c.disk_per_job).unwrap_or(0);
     let disk_reserve = parse_bytes(&c.reserve_disk).unwrap_or(0);
-    let disk_promised = disk_job * names.len() as u64;
+    let disk_promised = disk_job * busy as u64;
     let disk_room = disk_free
         .saturating_sub(disk_promised)
         .saturating_sub(disk_reserve);
@@ -254,11 +291,11 @@ pub async fn measure(cfg: &Config) -> Result<Capacity, String> {
     }
     if disk_room < disk_job {
         reasons.push(format!(
-            "disk: {} is left for a new job ({} free - {} kept for {} runners - {} reserve), but one job needs {}",
+            "disk: {} is left for a new job ({} free - {} kept for {} runners with a job - {} reserve), but one job needs {}",
             gib(disk_room),
             gib(disk_free),
             gib(disk_promised),
-            names.len(),
+            busy,
             gib(disk_reserve),
             gib(disk_job)
         ));
@@ -280,6 +317,7 @@ pub async fn measure(cfg: &Config) -> Result<Capacity, String> {
         cpus,
         load1,
         runners: names.len(),
+        busy,
         limit,
         limited_by,
         blocked,
@@ -299,6 +337,13 @@ mod tests {
         assert_eq!(parse_bytes("1024"), Some(1024));
         assert_eq!(parse_bytes("0B"), Some(0));
         assert_eq!(parse_bytes("lots"), None);
+    }
+
+    #[test]
+    fn only_a_runner_with_a_job_keeps_memory() {
+        assert_eq!(promised(1 << 30, 6 << 30, true), 5 << 30);
+        assert_eq!(promised(1 << 30, 6 << 30, false), 0);
+        assert_eq!(promised(7 << 30, 6 << 30, true), 0);
     }
 
     #[test]
