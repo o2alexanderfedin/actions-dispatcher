@@ -218,11 +218,14 @@ pub async fn measure(cfg: &Config) -> Result<Capacity, String> {
         ("disk", disk_room / disk_job.max(1)),
         ("CPU", (cpu_room / job_cpus.max(0.1)) as u64),
     ];
-    let (by, fit) = more
+    let fit = more.iter().map(|(_, n)| *n).min().unwrap_or(0);
+    // Every resource at that smallest number, so a tie names them all.
+    let by: Vec<&str> = more
         .iter()
-        .min_by_key(|(_, n)| *n)
-        .copied()
-        .unwrap_or(("memory", 0));
+        .filter(|(_, n)| *n == fit)
+        .map(|(r, _)| *r)
+        .collect();
+    let by = by.join(" and ");
     let by_resources = names.len() + fit as usize;
     let (limit, limited_by) = if cfg.max_jobs <= by_resources {
         (cfg.max_jobs, "max_jobs".to_string())
@@ -230,39 +233,43 @@ pub async fn measure(cfg: &Config) -> Result<Capacity, String> {
         (by_resources, by.to_string())
     };
     let load = load1 / cpus.max(1) as f64;
-    let blocked = if names.len() >= cfg.max_jobs {
-        Some(format!(
-            "max_jobs: {} runners run, the cap is {}",
+    // Every reason that holds, so a fix of one shows what still blocks.
+    let mut reasons = Vec::new();
+    if names.len() >= cfg.max_jobs {
+        reasons.push(format!(
+            "maximum runners: {} runners exist, and the maximum is {}",
             names.len(),
             cfg.max_jobs
-        ))
-    } else if disk_room < disk_job {
-        Some(format!(
-            "disk: {} free for jobs ({} free - {} for {} running jobs - {} reserve) < {} per job",
+        ));
+    }
+    if room < need {
+        reasons.push(format!(
+            "memory: {} is left for a new job ({} free - {} kept for runners - {} reserve), but one job needs {}",
+            gib(room),
+            gib(mem_available),
+            gib(mem_promised),
+            gib(reserve),
+            gib(need)
+        ));
+    }
+    if disk_room < disk_job {
+        reasons.push(format!(
+            "disk: {} is left for a new job ({} free - {} kept for {} runners - {} reserve), but one job needs {}",
             gib(disk_room),
             gib(disk_free),
             gib(disk_promised),
             names.len(),
             gib(disk_reserve),
             gib(disk_job)
-        ))
-    } else if room < need {
-        Some(format!(
-            "memory: {} free for jobs ({} available - {} promised to running jobs - {} reserve) < {} per job",
-            gib(room),
-            gib(mem_available),
-            gib(mem_promised),
-            gib(reserve),
-            gib(need)
-        ))
-    } else if load >= c.max_load {
-        Some(format!(
-            "CPU: load {load1:.1} on {cpus} CPUs = {load:.2} per CPU >= {}",
+        ));
+    }
+    if load >= c.max_load {
+        reasons.push(format!(
+            "CPU: the load is {load1:.1} on {cpus} CPUs, which is {load:.2} per CPU, and the maximum is {}",
             c.max_load
-        ))
-    } else {
-        None
-    };
+        ));
+    }
+    let blocked = (!reasons.is_empty()).then(|| reasons.join("; "));
     Ok(Capacity {
         mem_total,
         mem_available,

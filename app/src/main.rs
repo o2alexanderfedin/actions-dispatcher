@@ -246,22 +246,26 @@ fn menu(state: &Option<State>, url: &str) -> Menu {
     let menu = Menu::new();
     let info = |text: String| drop(menu.append(&MenuItem::new(text, false, None)));
     match state {
-        None => info(format!("Dispatcher not reachable at {url}")),
+        None => info(format!("No answer from the dispatcher at {url}")),
         Some(s) => {
             let busy: Vec<&Runner> = s.runners.iter().filter(|r| r.job.is_some()).collect();
-            let stopping = if s.stopping { " · stopping" } else { "" };
+            let stopping = if s.stopping {
+                " · stop in progress"
+            } else {
+                ""
+            };
             info(format!(
-                "{} jobs running · {} queued{stopping}",
+                "jobs that run: {} · jobs in the queue: {}{stopping}",
                 busy.len(),
                 s.queued.len()
             ));
             if let Some(c) = &s.capacity {
                 info(format!(
-                    "limit now: {} runners ({} running) · set by {} · cap {}",
+                    "runners possible now: {} (now {}) · limited by {} · maximum {}",
                     c.limit, c.runners, c.limited_by, s.config.max_jobs
                 ));
                 info(format!(
-                    "host: {} of {} memory free · {} of {} disk free · load {:.1} on {} CPUs",
+                    "host: memory free {} of {} · disk free {} of {} · CPU load {:.1} on {} CPUs",
                     gib(c.mem_available),
                     gib(c.mem_total),
                     gib(c.disk_free),
@@ -270,11 +274,11 @@ fn menu(state: &Option<State>, url: &str) -> Menu {
                     c.cpus
                 ));
                 if let Some(why) = &c.blocked {
-                    info(format!("no room for a new job: {why}"));
+                    info(format!("no new job can start. {why}"));
                 }
             }
             if let (Some(why), false) = (&s.waiting_reason, s.queued.is_empty()) {
-                info(format!("queued jobs wait: {why}"));
+                info(format!("jobs in the queue wait because: {why}"));
             }
             if let Some(d) = &s.discovering {
                 info(d.clone());
@@ -288,7 +292,7 @@ fn menu(state: &Option<State>, url: &str) -> Menu {
             }
             let waiting = s.runners.len() - busy.len();
             if waiting > 0 {
-                info(format!("    {waiting} runner(s) waiting for a job"));
+                info(format!("    {waiting} runner(s) without a job"));
             }
             for q in s.queued.iter().take(5) {
                 info(if q.title.is_empty() {
@@ -305,12 +309,12 @@ fn menu(state: &Option<State>, url: &str) -> Menu {
                 String::new()
             };
             let unknown = if c.unknown > 0 {
-                format!(" · result unknown {}", c.unknown)
+                format!(" · result not known {}", c.unknown)
             } else {
                 String::new()
             };
             info(format!(
-                "jobs ok {} · failed {} · cancelled {}{unknown}{errors}",
+                "jobs passed {} · failed {} · cancelled {}{unknown}{errors}",
                 c.ok, c.failed, c.cancelled
             ));
         }
@@ -422,7 +426,7 @@ fn limits_menu(l: &Limits) -> Submenu {
     let rows: [(&str, &str, &str, &[&str]); 7] = [
         (
             "max_jobs",
-            "Max runners (cap)",
+            "Maximum runners",
             &max_jobs,
             &["1", "2", "3", "4", "6", "8", "12", "16"],
         ),
@@ -453,7 +457,7 @@ fn limits_menu(l: &Limits) -> Submenu {
         ),
         (
             "max_load",
-            "Max load per CPU",
+            "Maximum load per CPU",
             &max_load,
             &["0.5", "0.7", "0.85", "1", "1.5"],
         ),
@@ -477,7 +481,11 @@ fn limits_menu(l: &Limits) -> Submenu {
         let _ = menu.append(&sub);
     }
     let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&MenuItem::new("All limits: Open Dashboard", false, None));
+    let _ = menu.append(&MenuItem::new(
+        "For all limits, open the dashboard",
+        false,
+        None,
+    ));
     menu
 }
 

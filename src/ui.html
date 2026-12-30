@@ -134,14 +134,14 @@ function meter(k, v, frac, cls = "") {
 }
 // The limits panel: one slider per limit; a change is sent when the slider is let go.
 const LIMITS = [
-  { key: "max_jobs", name: "Max runners (cap)", min: 1, max: 16, step: 1, unit: "", help: "never more runners than this, whatever the host holds" },
-  { key: "memory", name: "Memory per job", min: 2, max: 32, step: 1, unit: "g", help: "each runner container's memory limit" },
-  { key: "cpus", name: "CPUs per job", min: 1, max: 16, step: 1, unit: "", str: true, help: "each runner container's CPU limit" },
-  { key: "disk_per_job", name: "Disk per job", min: 10, max: 200, step: 5, unit: "g", help: "the disk a job may fill; counted for each running job" },
-  { key: "reserve_memory", name: "Memory reserve", min: 0, max: 16, step: 1, unit: "g", help: "memory left free for everything else" },
-  { key: "reserve_disk", name: "Disk reserve", min: 0, max: 300, step: 10, unit: "g", help: "disk left free for everything else" },
-  { key: "max_load", name: "Max load per CPU", min: 0.3, max: 2, step: 0.05, unit: "", help: "no new job while the 1-minute load per CPU is this high" },
-  { key: "idle_limit_s", name: "Idle runner timeout (s)", min: 60, max: 3600, step: 60, unit: "", help: "a runner that got no job in this time is removed" },
+  { key: "max_jobs", name: "Maximum runners", min: 1, max: 16, step: 1, unit: "", help: "the dispatcher never starts more runners than this, also when the host has free memory and disk" },
+  { key: "memory", name: "Memory per job", min: 2, max: 32, step: 1, unit: "g", help: "the memory limit of each new runner container" },
+  { key: "cpus", name: "CPUs per job", min: 1, max: 16, step: 1, unit: "", str: true, help: "the CPU limit of each new runner container" },
+  { key: "disk_per_job", name: "Disk per job", min: 10, max: 200, step: 5, unit: "g", help: "the disk space that one job can fill. The dispatcher keeps this space free for each runner" },
+  { key: "reserve_memory", name: "Memory reserve", min: 0, max: 16, step: 1, unit: "g", help: "memory that the dispatcher always leaves free for other programs" },
+  { key: "reserve_disk", name: "Disk reserve", min: 0, max: 300, step: 10, unit: "g", help: "disk space that the dispatcher always leaves free for other programs" },
+  { key: "max_load", name: "Maximum load per CPU", min: 0.3, max: 2, step: 0.05, unit: "", help: "no new job starts when the average load of the last minute, per CPU, is at this value or higher" },
+  { key: "idle_limit_s", name: "Time limit for a runner without a job (s)", min: 60, max: 3600, step: 60, unit: "", help: "the dispatcher removes a runner that gets no job in this time" },
 ];
 function toNum(v) {
   if (typeof v === "number") return v;
@@ -163,11 +163,11 @@ function buildLimits() {
 }
 async function sendLimit(l, range) {
   const v = l.unit === "g" ? range.value + "g" : l.str ? String(range.value) : Number(range.value);
-  $("limitsmsg").textContent = "saving…";
+  $("limitsmsg").textContent = "save in progress…";
   try {
     const r = await fetch("/api/limits", { method: "POST", headers: { "content-type": "application/json", "x-dispatcher-client": "web UI" }, body: JSON.stringify({ [l.key]: v }) });
     $("limitsmsg").textContent = r.ok ? "saved: " + l.name + " " + v + (l.unit === "g" ? "" : "") : "refused: " + await r.text();
-  } catch { $("limitsmsg").textContent = "not saved: dispatcher not reachable"; }
+  } catch { $("limitsmsg").textContent = "not saved: the dispatcher does not answer"; }
   delete range.dataset.dirty;
   tick();
 }
@@ -185,57 +185,57 @@ buildLimits();
 
 function render(s) {
   const c = s.config, busy = s.runners.filter(r => r.job).length;
-  const notes = [s.discovering, s.waiting_reason && s.queued.length ? "queued jobs wait: " + s.waiting_reason : null].filter(Boolean);
+  const notes = [s.discovering, s.waiting_reason && s.queued.length ? "jobs in the queue wait because: " + s.waiting_reason : null].filter(Boolean);
   $("notice").hidden = !notes.length;
   $("notice").textContent = notes.join(" · ");
   const h = s.capacity;
   showLimits(c);
   $("host").replaceChildren(...(h ? [
-    meter("current limit: " + h.limit + " runners (cap " + c.max_jobs + ") · set by " + h.limited_by, h.runners + " / " + h.limit, h.limit ? h.runners / h.limit : 1, h.runners >= h.limit ? "warn" : ""),
-    meter("host memory used (total " + gib(h.mem_total) + ")", gib(h.mem_total - h.mem_available), 1 - h.mem_available / h.mem_total),
-    tile("memory promised to running jobs", gib(h.mem_promised)),
-    meter("disk used (total " + gib(h.disk_total) + ")", gib(h.disk_total - h.disk_free), 1 - h.disk_free / h.disk_total),
-    tile("disk promised to " + h.runners + " running jobs", gib(h.disk_promised)),
-    meter("load (1 min) on " + h.cpus + " CPUs", h.load1.toFixed(1), h.load1 / h.cpus),
-    tile("new job", h.blocked ? "no room" : "fits", h.blocked ? "warn" : "ok"),
-  ] : [tile("host", "not measured yet")]));
-  $("sub").textContent = `label ${c.label} · owners ${c.owners.join(", ")} · up ${ago(s.up_since)}` + (s.stopping ? " · stopping" : "");
-  $("fresh").textContent = s.last_pass ? `last pass ${time(s.last_pass)} (${(s.last_pass_ms / 1000).toFixed(1)} s)` : "first pass running" + (s.discovering ? ": " + s.discovering : "");
+    meter("runners possible now: " + h.limit + " (maximum " + c.max_jobs + ") · limited by " + h.limited_by, h.runners + " / " + h.limit, h.limit ? h.runners / h.limit : 1, h.runners >= h.limit ? "warn" : ""),
+    meter("memory used on the host (of " + gib(h.mem_total) + ")", gib(h.mem_total - h.mem_available), 1 - h.mem_available / h.mem_total),
+    tile("memory kept for runners (their limits less their use)", gib(h.mem_promised)),
+    meter("disk used (of " + gib(h.disk_total) + ")", gib(h.disk_total - h.disk_free), 1 - h.disk_free / h.disk_total),
+    tile("disk kept for " + h.runners + " runners (disk per job for each)", gib(h.disk_promised)),
+    meter("CPU load (average of last minute) on " + h.cpus + " CPUs", h.load1.toFixed(1), h.load1 / h.cpus),
+    tile("space for one more job", h.blocked ? "no" : "yes", h.blocked ? "warn" : "ok"),
+  ] : [tile("host", "no measurement yet")]));
+  $("sub").textContent = `label ${c.label} · accounts ${c.owners.join(", ")} · started ${ago(s.up_since)} ago` + (s.stopping ? " · stop in progress" : "");
+  $("fresh").textContent = s.last_pass ? `last check at ${time(s.last_pass)} (took ${(s.last_pass_ms / 1000).toFixed(1)} s)` : "first check is not done" + (s.discovering ? ": " + s.discovering : "");
   const rl = s.rate_limit;
   $("tiles").replaceChildren(
-    tile("runners busy (cap " + c.max_jobs + ")", busy, busy ? "busy" : ""),
-    tile("waiting for a job", s.runners.length - busy),
-    tile("queued jobs", s.queued.length, s.queued.length ? "warn" : ""),
-    tile("repositories (label / listed)", `${s.repos.length} / ${s.repos_listed}`),
+    tile("runners with a job (maximum " + c.max_jobs + ")", busy, busy ? "busy" : ""),
+    tile("runners without a job", s.runners.length - busy),
+    tile("jobs in the queue", s.queued.length, s.queued.length ? "warn" : ""),
+    tile("repositories that use the label / all repositories", `${s.repos.length} / ${s.repos_listed}`),
     tile("runners started", s.counters.started),
-    tile("jobs ok / failed / cancelled / result unknown", `${s.counters.ok} / ${s.counters.failed} / ${s.counters.cancelled} / ${s.counters.unknown}`, s.counters.failed ? "bad" : s.counters.unknown ? "warn" : ""),
-    tile("idle runners stopped", s.counters.idle_stopped),
-    tile("errors (start / GitHub)", `${s.counters.start_errors} / ${s.counters.github_errors}`, s.counters.start_errors + s.counters.github_errors ? "bad" : ""),
-    tile("GitHub calls left", rl ? `${rl.remaining} / ${rl.limit}` : "?", rl && rl.remaining < rl.limit / 10 ? "bad" : ""),
+    tile("jobs: passed / failed / cancelled / result not known", `${s.counters.ok} / ${s.counters.failed} / ${s.counters.cancelled} / ${s.counters.unknown}`, s.counters.failed ? "bad" : s.counters.unknown ? "warn" : ""),
+    tile("runners removed because they got no job", s.counters.idle_stopped),
+    tile("errors: runner start / GitHub", `${s.counters.start_errors} / ${s.counters.github_errors}`, s.counters.start_errors + s.counters.github_errors ? "bad" : ""),
+    tile("GitHub API calls left in this hour", rl ? `${rl.remaining} / ${rl.limit}` : "?", rl && rl.remaining < rl.limit / 10 ? "bad" : ""),
   );
   $("runners").replaceChildren(table(["slot", "runner", "repository", "kind", "job", "age", "cache group"],
     s.runners.map(r => [r.slot, logLink(r.name), r.repo, r.kind || "plain",
-      jobCell(r, "waiting for a job"), ago(r.started), el("span", { class: "mono" }, r.cache_group)]),
-    "No runner now."));
-  $("queued").replaceChildren(table(["since", "repository", "job", "kind"],
+      jobCell(r, "no job yet"), ago(r.started), el("span", { class: "mono" }, r.cache_group)]),
+    "There are no runners now."));
+  $("queued").replaceChildren(table(["in queue since", "repository", "job", "kind"],
     s.queued.map(j => [ago(j.created_at), j.repo, jobCell(j, ""), j.kind || "plain"]),
-    "No queued job."));
-  $("finished").replaceChildren(table(["ended", "runner", "repository", "kind", "job", "took", "result"],
-    s.finished.slice().reverse().slice(0, 50).map(f => [time(f.ended), logLink(f.name), f.repo, f.kind || "plain", jobCell(f, "no job"),
+    "The queue is empty."));
+  $("finished").replaceChildren(table(["ended", "runner", "repository", "kind", "job", "duration", "result"],
+    s.finished.slice().reverse().slice(0, 50).map(f => [time(f.ended), logLink(f.name), f.repo, f.kind || "plain", jobCell(f, "got no job"),
       ago(new Date(Date.now() - (new Date(f.ended) - new Date(f.started)))), result(f)]),
-    "Nothing finished since the start."));
+    "No runner ended after the dispatcher started."));
   $("events").replaceChildren(table(["time", "event"],
-    s.events.slice().reverse().map(e => [time(e.at), el("span", { class: e.error ? "bad mono" : "mono" }, e.text)]), "No event."));
+    s.events.slice().reverse().map(e => [time(e.at), el("span", { class: e.error ? "bad mono" : "mono" }, e.text)]), "No events."));
   $("repos").replaceChildren(table(["repository"], s.repos.map(r => [el("a", { href: "https://github.com/" + r + "/actions", target: "_blank", rel: "noreferrer" }, r)]),
-    "No repository names the label yet."));
+    "No repository uses the label, or the first check is not done."));
 }
 
 async function tick() {
   try {
     const r = await fetch("/api/state");
     if (r.ok) render(await r.json());
-    else $("fresh").textContent = "dispatcher answered " + r.status;
-  } catch { $("fresh").textContent = "dispatcher not reachable"; }
+    else $("fresh").textContent = "last answer from the dispatcher: " + r.status;
+  } catch { $("fresh").textContent = "the dispatcher does not answer"; }
 }
 tick();
 setInterval(tick, 2000);
