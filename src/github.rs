@@ -148,6 +148,10 @@ pub struct QueuedJob {
     pub url: String,
     /// The kind label, or "" for the plain image.
     pub kind: String,
+    /// How many jobs of its run finished: a held job waits for this to grow.
+    pub run_done: usize,
+    /// GitHub holds it back (see held.rs): it gets no new runner now.
+    pub held: bool,
 }
 
 /// The queued jobs of `repo` that ask for the label. A job of a pull request
@@ -169,11 +173,13 @@ pub async fn waiting_jobs(cfg: &Config, repo: &str) -> Result<Vec<QueuedJob>> {
             "repos/{repo}/actions/runs/{}/jobs?filter=latest&per_page=100",
             run["id"]
         );
-        for j in api(&path, None, None).await?["jobs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
+        let all = api(&path, None, None).await?;
+        let all: Vec<&Value> = all["jobs"].as_array().into_iter().flatten().collect();
+        let run_done = all
+            .iter()
+            .filter(|j| j["status"].as_str() == Some("completed"))
+            .count();
+        for j in all {
             let labels: Vec<&str> = j["labels"]
                 .as_array()
                 .into_iter()
@@ -200,6 +206,8 @@ pub async fn waiting_jobs(cfg: &Config, repo: &str) -> Result<Vec<QueuedJob>> {
                     .find(|l| cfg.kind(l).is_some())
                     .map(|l| l.to_string())
                     .unwrap_or_default(),
+                run_done,
+                held: false,
             });
         }
     }

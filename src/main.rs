@@ -12,6 +12,7 @@
 mod capacity;
 mod config;
 mod github;
+mod held;
 mod limits;
 mod runner;
 mod state;
@@ -395,6 +396,24 @@ async fn reap(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>) {
             let mut s = state.lock().unwrap();
             s.counters.idle_stopped += 1;
             s.finish(r.view.clone(), "removed: got no job".into(), "idle");
+            // The queued jobs it could have taken are held back by GitHub.
+            let queued = s.queued.clone();
+            let held = s.held.hold(
+                &queued,
+                &r.view.repo,
+                &r.view.kind,
+                r.view.started,
+                Utc::now(),
+            );
+            if !held.is_empty() {
+                s.log(
+                    false,
+                    format!(
+                        "GitHub gives no runner to {}: no new runner for them until another job of their run ends (max-parallel, concurrency or needs)",
+                        held.join(", ")
+                    ),
+                );
+            }
         } else {
             keep.push(r);
         }
@@ -453,7 +472,15 @@ async fn start(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>, repos: &
         }
     }
     waiting.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-    state.lock().unwrap().queued = waiting.clone();
+    {
+        let mut s = state.lock().unwrap();
+        s.held.release(&waiting, Utc::now());
+        for j in &mut waiting {
+            j.held = s.held.contains(j.id);
+        }
+        s.queued = waiting.clone();
+    }
+    let waiting: Vec<_> = waiting.into_iter().filter(|j| !j.held).collect();
 
     // A started runner that has no job yet will take one waiting job of its repository and kind.
     let mut idle: BTreeMap<(String, String), usize> = BTreeMap::new();
