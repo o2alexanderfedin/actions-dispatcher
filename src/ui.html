@@ -117,7 +117,7 @@ function logLink(name) { return el("button", { class: "link mono", on: () => ope
 // A job as GitHub shows it: the run's title (a link to the run), then the
 // workflow and the job's own name.
 function jobCell(j, idle) {
-  const name = j.job || j.name;
+  const name = "job" in j ? j.job : j.name;
   if (!name) { return el("span", { class: "muted" }, idle); }
   const title = j.title || name, url = j.run_url || j.url;
   const head = url ? el("a", { href: url, target: "_blank", rel: "noreferrer" }, title) : el("span", {}, title);
@@ -216,11 +216,11 @@ function render(s) {
   const h = s.capacity;
   showLimits(c);
   put("host", ...(h ? [
-    meter("runners possible now: " + h.limit + " (maximum " + c.max_jobs + ") · limited by " + h.limited_by, h.runners + " / " + h.limit, h.limit ? h.runners / h.limit : 1, h.runners >= h.limit ? "warn" : ""),
+    meter("runners on the host now" + (h.others.length ? " (" + h.others.length + " of them not started by the dispatcher)" : "") + " / runners possible now (maximum " + c.max_jobs + ", limited by " + h.limited_by + ")", h.runners + " / " + h.limit, h.limit ? h.runners / h.limit : 1, h.runners >= h.limit ? "warn" : ""),
     meter("memory used on the host (of " + gib(h.mem_total) + ")", gib(h.mem_total - h.mem_available), 1 - h.mem_available / h.mem_total),
-    tile("memory kept for " + h.busy + " runners with a job (their limits less their use)", gib(h.mem_promised)),
+    tile("memory kept for " + h.busy + " runners: the dispatcher's runners and other runners with a job (their limits less their use)", gib(h.mem_promised)),
     meter("disk used (of " + gib(h.disk_total) + ")", gib(h.disk_total - h.disk_free), 1 - h.disk_free / h.disk_total),
-    tile("disk kept for " + h.busy + " runners with a job (disk per job for each)", gib(h.disk_promised)),
+    tile("disk kept for " + h.busy + " runners: the dispatcher's runners and other runners with a job (disk per job for each)", gib(h.disk_promised)),
     meter("CPU load (average of last minute) on " + h.cpus + " CPUs", h.load1.toFixed(1), h.load1 / h.cpus),
     tile("space for one more job", h.blocked ? "no" : "yes", h.blocked ? "warn" : "ok"),
   ] : [tile("host", "no measurement yet")]));
@@ -240,7 +240,9 @@ function render(s) {
   );
   put("runners", table(["slot", "runner", "repository", "kind", "job", "age", "cache group"],
     s.runners.map(r => [r.slot, logLink(r.name), r.repo, r.kind || "plain",
-      jobCell(r, "no job yet"), ago(r.started), el("span", { class: "mono" }, r.cache_group)]),
+      jobCell(r, "no job yet"), ago(r.started), el("span", { class: "mono" }, r.cache_group)])
+      .concat((h ? h.others : []).map(o => ["", el("span", { class: "mono" }, o.name), "", "not started by the dispatcher",
+        el("span", { class: "muted" }, o.job ? "runs a job" : "no job"), "", ""])),
     "There are no runners now."));
   put("queued", table(["in queue since", "repository", "job", "kind", "state"],
     s.queued.map(j => [ago(j.created_at), j.repo, jobCell(j, ""), j.kind || "plain",

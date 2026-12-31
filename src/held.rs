@@ -6,8 +6,10 @@
 //!
 //! So when a runner is removed because it got no job, the queued jobs that it
 //! could have taken are held: they get no new runner until another job of
-//! their run ends (GitHub may give them out then), or until `RELEASE` passed,
-//! so a job is never held for ever. The holds are saved in the state folder,
+//! their run ends (GitHub may give them out then), or until a time passed,
+//! so a job is never held for ever. That time is `RELEASE` for the first
+//! hold of a job and doubles with each next hold, to at most `LONGEST`: a run
+//! whose other job takes hours gets few useless runners. The holds are saved in the state folder,
 //! so a restart does not start the same useless runners again.
 
 use std::collections::BTreeMap;
@@ -19,11 +21,22 @@ use crate::github::QueuedJob;
 
 /// A hold ends after this time also when the job's run made no progress.
 pub const RELEASE: Duration = Duration::minutes(30);
+/// The longest hold.
+pub const LONGEST: Duration = Duration::hours(4);
 
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Held {
     /// Job id: the finished jobs of its run, and the time, when it was held.
     jobs: BTreeMap<u64, (usize, DateTime<Utc>)>,
+    /// Job id: the finished jobs of its run, and how many times the job was
+    /// held since that count changed.
+    #[serde(default)]
+    holds: BTreeMap<u64, (usize, u32)>,
+}
+
+/// How long the `n`th hold of a job lasts.
+fn length(n: u32) -> Duration {
+    (RELEASE * 2i32.pow(n.saturating_sub(1).min(8))).min(LONGEST)
 }
 
 impl Held {
@@ -46,6 +59,11 @@ impl Held {
             .filter(|j| j.repo == repo && j.kind == kind && waited(j))
         {
             if self.jobs.insert(j.id, (j.run_done, now)).is_none() {
+                let n = self.holds.entry(j.id).or_insert((j.run_done, 0));
+                if n.0 != j.run_done {
+                    *n = (j.run_done, 0);
+                }
+                n.1 += 1;
                 names.push(j.name.clone());
             }
         }
@@ -53,12 +71,16 @@ impl Held {
     }
 
     /// Keeps only the holds of jobs that still wait, whose run finished no
-    /// other job since, and that are younger than `RELEASE`.
+    /// other job since, and whose hold time did not end.
     pub fn release(&mut self, waiting: &[QueuedJob], now: DateTime<Utc>) {
         let done: BTreeMap<u64, usize> = waiting.iter().map(|j| (j.id, j.run_done)).collect();
+        let holds = &self.holds;
         self.jobs.retain(|id, (run_done, since)| {
-            done.get(id) == Some(run_done) && now - *since < RELEASE
+            let n = holds.get(id).map_or(1, |h| h.1);
+            done.get(id) == Some(run_done) && now - *since < length(n)
         });
+        self.holds
+            .retain(|id, (run_done, _)| done.get(id) == Some(run_done));
     }
 
     pub fn contains(&self, id: u64) -> bool {
@@ -166,5 +188,27 @@ mod tests {
         assert!(!h.contains(1) && h.contains(2));
         h.release(&[job(2, "a/r", "k", 0)], now + RELEASE);
         assert!(!h.contains(2));
+    }
+
+    #[test]
+    fn each_next_hold_of_a_job_is_longer() {
+        let mut now = Utc::now();
+        let mut h = Held::default();
+        let q = [job(1, "a/r", "k", 0)];
+        for wait in [RELEASE, RELEASE * 2, RELEASE * 4, LONGEST, LONGEST] {
+            h.hold(&q, "a/r", "k", now, now);
+            h.release(&q, now + wait - Duration::seconds(1));
+            assert!(h.contains(1), "held for {wait}");
+            now += wait;
+            h.release(&q, now);
+            assert!(!h.contains(1), "released after {wait}");
+        }
+        h.release(&[job(1, "a/r", "k", 1)], now);
+        h.hold(&[job(1, "a/r", "k", 1)], "a/r", "k", now, now);
+        h.release(&[job(1, "a/r", "k", 1)], now + RELEASE);
+        assert!(
+            !h.contains(1),
+            "a job of the run ended: the first length again"
+        );
     }
 }
