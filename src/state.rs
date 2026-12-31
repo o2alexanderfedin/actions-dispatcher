@@ -93,6 +93,9 @@ pub struct State {
     pub waiting_reason: Option<String>,
     /// Progress of a long read of the repositories' workflows.
     pub discovering: Option<String>,
+    /// Queued jobs that GitHub holds back: they get no new runner now.
+    #[serde(skip)]
+    pub held: crate::held::Held,
 }
 
 impl State {
@@ -116,6 +119,7 @@ impl State {
             capacity_at: None,
             waiting_reason: None,
             discovering: None,
+            held: Default::default(),
         }
     }
 
