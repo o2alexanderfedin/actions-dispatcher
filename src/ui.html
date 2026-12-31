@@ -217,8 +217,9 @@ function render(s) {
     s.runners.map(r => [r.slot, logLink(r.name), r.repo, r.kind || "plain",
       jobCell(r, "no job yet"), ago(r.started), el("span", { class: "mono" }, r.cache_group)]),
     "There are no runners now."));
-  $("queued").replaceChildren(table(["in queue since", "repository", "job", "kind"],
-    s.queued.map(j => [ago(j.created_at), j.repo, jobCell(j, ""), (j.kind || "plain") + (j.held ? " · GitHub holds it (max-parallel, concurrency or needs)" : "")]),
+  $("queued").replaceChildren(table(["in queue since", "repository", "job", "kind", "state"],
+    s.queued.map(j => [ago(j.created_at), j.repo, jobCell(j, ""), j.kind || "plain",
+      j.held ? "GitHub gives it to no runner yet: it waits for another job of its run (max-parallel, concurrency or needs)" : "waits for a runner"]),
     "The queue is empty."));
   $("finished").replaceChildren(table(["ended", "runner", "repository", "kind", "job", "duration", "result"],
     s.finished.slice().reverse().slice(0, 50).map(f => [time(f.ended), logLink(f.name), f.repo, f.kind || "plain", jobCell(f, "got no job"),

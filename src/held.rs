@@ -7,9 +7,11 @@
 //! So when a runner is removed because it got no job, the queued jobs that it
 //! could have taken are held: they get no new runner until another job of
 //! their run ends (GitHub may give them out then), or until `RELEASE` passed,
-//! so a job is never held for ever.
+//! so a job is never held for ever. The holds are saved in the state folder,
+//! so a restart does not start the same useless runners again.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -18,7 +20,7 @@ use crate::github::QueuedJob;
 /// A hold ends after this time also when the job's run made no progress.
 pub const RELEASE: Duration = Duration::minutes(30);
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Held {
     /// Job id: the finished jobs of its run, and the time, when it was held.
     jobs: BTreeMap<u64, (usize, DateTime<Utc>)>,
@@ -61,6 +63,22 @@ impl Held {
 
     pub fn contains(&self, id: u64) -> bool {
         self.jobs.contains_key(&id)
+    }
+
+    /// The holds saved in `file`, or none.
+    pub fn load(file: &Path) -> Held {
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    /// Saves the holds in `file`, through a new file and a rename.
+    pub fn save(&self, file: &Path) -> Result<(), String> {
+        let tmp = file.with_extension("json.new");
+        let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, file).map_err(|e| format!("{}: {e}", file.display()))
     }
 }
 
@@ -108,6 +126,18 @@ mod tests {
             .to_utc();
         let held = h.hold(&[job(1, "a/r", "k", 0)], "a/r", "k", started, Utc::now());
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn holds_survive_a_save_and_a_load() {
+        let now = Utc::now();
+        let mut h = Held::default();
+        h.hold(&[job(7, "a/r", "k", 2)], "a/r", "k", now, now);
+        let file = std::env::temp_dir().join(format!("held-{}.json", std::process::id()));
+        h.save(&file).unwrap();
+        assert!(Held::load(&file) == h);
+        std::fs::remove_file(&file).unwrap();
+        assert!(Held::load(&file) == Held::default(), "no file: no holds");
     }
 
     #[test]
