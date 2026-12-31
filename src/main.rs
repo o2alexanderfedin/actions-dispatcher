@@ -155,6 +155,7 @@ async fn run(cfg: Config, state: Shared, stopping: Arc<AtomicBool>) {
     );
 
     let mut discovery = Discovery::load(&cfg);
+    state.lock().unwrap().held = held::Held::load(&held_file(&cfg));
     state.lock().unwrap().repos = discovery.repos.iter().cloned().collect();
     let mut rate_checked: Option<Instant> = None;
 
@@ -406,6 +407,9 @@ async fn reap(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>) {
                 Utc::now(),
             );
             if !held.is_empty() {
+                if let Err(e) = s.held.save(&held_file(cfg)) {
+                    s.log(true, e);
+                }
                 s.log(
                     false,
                     format!(
@@ -457,6 +461,11 @@ async fn measure(cfg: &Config, state: &Shared) -> Option<capacity::Capacity> {
     }
 }
 
+/// Where the holds of held.rs are saved.
+fn held_file(cfg: &Config) -> std::path::PathBuf {
+    cfg.state_dir.join("held.json")
+}
+
 /// Starts a runner for the oldest waiting job that has no runner yet, when
 /// the host has room for it: at most one per pass, so the next pass measures
 /// the host with that job in it.
@@ -474,7 +483,13 @@ async fn start(cfg: &Config, state: &Shared, runners: &mut Vec<Runner>, repos: &
     waiting.sort_by(|a, b| a.created_at.cmp(&b.created_at));
     {
         let mut s = state.lock().unwrap();
+        let before = s.held.clone();
         s.held.release(&waiting, Utc::now());
+        if s.held != before
+            && let Err(e) = s.held.save(&held_file(cfg))
+        {
+            s.log(true, e);
+        }
         for j in &mut waiting {
             j.held = s.held.contains(j.id);
         }
