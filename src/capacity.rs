@@ -38,8 +38,12 @@ pub struct Capacity {
     pub load1: f64,
     /// Running runner containers on the host (ours and others of the label).
     pub runners: usize,
-    /// Those of them that run a job now.
+    /// Those of them for which memory and disk are kept: all of ours (a job
+    /// can come at any time), and the others that run a job now.
     pub busy: usize,
+    /// The running runners of the label that this dispatcher did not start
+    /// (a permanent runner, or one of another dispatcher).
+    pub others: Vec<Other>,
     /// How many runners the host holds now: the running ones plus as many
     /// more as memory, disk and CPU allow, at most `max_jobs`.
     pub limit: usize,
@@ -47,6 +51,13 @@ pub struct Capacity {
     pub limited_by: String,
     /// Why no job may start now, or None.
     pub blocked: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Other {
+    pub name: String,
+    /// It runs a job now.
+    pub job: bool,
 }
 
 /// "6g", "512m", "1.5g", "1073741824" -> bytes.
@@ -209,6 +220,7 @@ pub async fn measure(cfg: &Config, ours: &[String]) -> Result<Capacity, String> 
     let names: Vec<&str> = names.lines().filter(|n| !n.is_empty()).collect();
     let disk_job = parse_bytes(&cfg.capacity.disk_per_job).unwrap_or(0);
     let mut busy = 0;
+    let mut others = Vec::new();
     let mut mem_promised = 0;
     if !names.is_empty() {
         let mut cmd = Command::new("docker");
@@ -227,7 +239,14 @@ pub async fn measure(cfg: &Config, ours: &[String]) -> Result<Capacity, String> 
             let Some((used, limit)) = usage.split_once('/') else {
                 continue;
             };
-            let job = ours.iter().any(|o| o == name) || has_job(name).await;
+            let job = ours.iter().any(|o| o == name) || {
+                let job = has_job(name).await;
+                others.push(Other {
+                    name: name.to_string(),
+                    job,
+                });
+                job
+            };
             busy += usize::from(job);
             let (used, limit) = (
                 parse_bytes(used).unwrap_or(0),
@@ -320,6 +339,7 @@ pub async fn measure(cfg: &Config, ours: &[String]) -> Result<Capacity, String> 
         load1,
         runners: names.len(),
         busy,
+        others,
         limit,
         limited_by,
         blocked,
