@@ -2,7 +2,7 @@
 # Linux FUSE (libfuse 2 and 3, headers and tools), and slicecache (compile cache).
 # Projects that mount FUSE in their tests can do so here. Label: rust-ci.
 FROM ghcr.io/actions/actions-runner:latest
-ARG RUST_VERSION=1.100.0
+ARG RUST_VERSION=1.101.0
 USER root
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       build-essential clang lld pkg-config python3 git curl ca-certificates \
@@ -13,9 +13,8 @@ ENV PATH=/home/runner/.cargo/bin:$PATH
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain ${RUST_VERSION} \
       --component clippy --component rustfmt --component llvm-tools-preview \
     && rustc --version && cargo --version
-# Extra pinned toolchains (change them to what your projects pin).
-RUN rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt \
-    && rustup toolchain install 1.85 --profile minimal
+# One toolchain only: the latest stable. A job that pins another version
+# installs it itself (rustup toolchain install, or rust-toolchain.toml).
 # slicecache is pinned; change SLICECACHE_VERSION to update it.
 ARG SLICECACHE_VERSION=0.5.1
 RUN base=https://github.com/o2alexanderfedin/slicecache/releases/download/v${SLICECACHE_VERSION} \

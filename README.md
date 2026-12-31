@@ -155,6 +155,23 @@ Cache volumes are shared per *cache group*: repositories with the same set of
 users who can push share one cache, so nobody can plant cache entries that
 people outside their group reuse.
 
+The `rust-ci` image has one Rust toolchain, the latest stable. A job that pins
+another version installs it itself (`rustup toolchain install`, or its
+`rust-toolchain.toml`).
+
+### A permanent runner
+
+A runner that stays, beside the ones the dispatcher starts and removes, takes
+one repository's jobs under its own labels:
+
+```sh
+deploy/permanent-runner.sh OWNER/REPO NAME LABELS [IMAGE]
+```
+
+It shares the `rust-ci` cache volumes and the `rust-ci` image. A container
+keeps the image it was made from, so run the script again after a new image:
+it refuses while the runner has a job, and else replaces the container.
+
 ## Observability
 
 | Endpoint | What |

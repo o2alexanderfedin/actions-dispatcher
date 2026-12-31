@@ -30,3 +30,4 @@ jobs:
       - run: bash -n images/build.sh
       - run: bash -n images/rust/dind-entry.sh
       - run: bash -n macos/build-app.sh
+      - run: bash -n deploy/permanent-runner.sh
