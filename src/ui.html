@@ -84,26 +84,27 @@ function duration(ms) {
   if (s < 86400) return Math.floor(s / 3600) + " h " + Math.floor(s % 3600 / 60) + " min";
   return Math.floor(s / 86400) + " d " + Math.floor(s % 86400 / 3600) + " h";
 }
-// A time since `t` that goes up each second. Only its text changes, so the
-// page does not rebuild the table for it.
-function since(t) { return el("span", { "data-t": t || "" }); }
-function showAges() { for (const e of document.querySelectorAll("[data-t]")) { const v = ago(e.dataset.t); if (e.textContent !== v) e.textContent = v; } }
-// Replaces a part of the page only when its content changed: a rebuilt part
-// loses a click that is in progress and a text selection in it.
-const shown = {};
-function put(id, ...nodes) {
-  const box = el("div", {}, ...nodes);
-  if (shown[id] === box.innerHTML) return;
-  shown[id] = box.innerHTML;
-  $(id).replaceChildren(...box.childNodes);
+// Updates a part of the page in place: only a text or an attribute that
+// changed is written, and an element is replaced only when its kind changed.
+// So a link stays under the mouse and a text selection stays.
+function patch(cur, next) {
+  const want = [...next.childNodes];
+  want.forEach((n, i) => {
+    const c = cur.childNodes[i];
+    if (!c) cur.append(n);
+    else if (c.nodeType !== n.nodeType || c.nodeName !== n.nodeName) cur.replaceChild(n, c);
+    else if (n.nodeType === Node.TEXT_NODE) { if (c.nodeValue !== n.nodeValue) c.nodeValue = n.nodeValue; }
+    else {
+      for (const a of [...c.attributes]) if (!n.hasAttribute(a.name)) c.removeAttribute(a.name);
+      for (const a of [...n.attributes]) if (c.getAttribute(a.name) !== a.value) c.setAttribute(a.name, a.value);
+      c.onclick = n.onclick;
+      patch(c, n);
+    }
+  });
+  while (cur.childNodes.length > want.length) cur.lastChild.remove();
 }
-// No update while a mouse button is down or text is selected, so a click
-// and a copy work.
-let pressed = false;
-addEventListener("mousedown", () => { pressed = true; });
-addEventListener("mouseup", () => { pressed = false; });
-addEventListener("blur", () => { pressed = false; });
-function busyUser() { return pressed || !document.getSelection().isCollapsed; }
+function put(id, ...nodes) { patch($(id), el("div", {}, ...nodes)); }
+function text(id, v) { if ($(id).textContent !== v) $(id).textContent = v; }
 function time(t) { return t ? new Date(t).toLocaleTimeString() : ""; }
 function table(head, rows, empty) {
   if (!rows.length) return el("div", { class: "empty" }, empty);
@@ -132,8 +133,9 @@ async function openLog(name) {
     const pre = $("logtext"), atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
     const r = await fetch("/api/runs/" + encodeURIComponent(name) + "/log");
     const text = r.ok ? await r.text() : "(no log)";
-    if (busyUser() || pre.textContent === text) return;
-    pre.textContent = text;
+    // A log only grows: add the new end, so a selection in it stays.
+    if (text.startsWith(pre.textContent)) { if (text.length > pre.textContent.length) pre.append(text.slice(pre.textContent.length)); }
+    else pre.textContent = text;
     if (atEnd) pre.scrollTop = pre.scrollHeight;
   };
   $("logtext").textContent = "";
@@ -200,7 +202,8 @@ function showLimits(c) {
     if (!row || row.range.dataset.dirty || document.activeElement === row.range) continue;
     const n = toNum(cur[l.key]);
     row.range.value = n;
-    row.val.textContent = (l.unit === "g" ? n.toFixed(n % 1 ? 1 : 0) + "g" : String(cur[l.key]));
+    const v = l.unit === "g" ? n.toFixed(n % 1 ? 1 : 0) + "g" : String(cur[l.key]);
+    if (row.val.textContent !== v) row.val.textContent = v;
   }
 }
 buildLimits();
@@ -209,7 +212,7 @@ function render(s) {
   const c = s.config, busy = s.runners.filter(r => r.job).length;
   const notes = [s.discovering, s.waiting_reason && s.queued.length ? "jobs in the queue wait because: " + s.waiting_reason : null].filter(Boolean);
   $("notice").hidden = !notes.length;
-  $("notice").textContent = notes.join(" · ");
+  text("notice", notes.join(" · "));
   const h = s.capacity;
   showLimits(c);
   put("host", ...(h ? [
@@ -221,8 +224,8 @@ function render(s) {
     meter("CPU load (average of last minute) on " + h.cpus + " CPUs", h.load1.toFixed(1), h.load1 / h.cpus),
     tile("space for one more job", h.blocked ? "no" : "yes", h.blocked ? "warn" : "ok"),
   ] : [tile("host", "no measurement yet")]));
-  $("sub").textContent = `label ${c.label} · accounts ${c.owners.join(", ")} · started ${ago(s.up_since)} ago` + (s.stopping ? " · stop in progress" : "");
-  $("fresh").textContent = s.last_pass ? `last check at ${time(s.last_pass)} (took ${(s.last_pass_ms / 1000).toFixed(1)} s)` : "first check is not done" + (s.discovering ? ": " + s.discovering : "");
+  text("sub", `label ${c.label} · accounts ${c.owners.join(", ")} · started ${ago(s.up_since)} ago` + (s.stopping ? " · stop in progress" : ""));
+  text("fresh", s.last_pass ? `last check at ${time(s.last_pass)} (took ${(s.last_pass_ms / 1000).toFixed(1)} s)` : "first check is not done" + (s.discovering ? ": " + s.discovering : ""));
   const rl = s.rate_limit;
   put("tiles", 
     tile("runners with a job (maximum " + c.max_jobs + ")", busy, busy ? "busy" : ""),
@@ -237,10 +240,10 @@ function render(s) {
   );
   put("runners", table(["slot", "runner", "repository", "kind", "job", "age", "cache group"],
     s.runners.map(r => [r.slot, logLink(r.name), r.repo, r.kind || "plain",
-      jobCell(r, "no job yet"), since(r.started), el("span", { class: "mono" }, r.cache_group)]),
+      jobCell(r, "no job yet"), ago(r.started), el("span", { class: "mono" }, r.cache_group)]),
     "There are no runners now."));
   put("queued", table(["in queue since", "repository", "job", "kind", "state"],
-    s.queued.map(j => [since(j.created_at), j.repo, jobCell(j, ""), j.kind || "plain",
+    s.queued.map(j => [ago(j.created_at), j.repo, jobCell(j, ""), j.kind || "plain",
       j.held ? "GitHub gives it to no runner yet: it waits for another job of its run (max-parallel, concurrency or needs)" : "waits for a runner"]),
     "The queue is empty."));
   put("finished", table(["ended", "runner", "repository", "kind", "job", "duration", "result"],
@@ -257,7 +260,7 @@ async function tick() {
   try {
     const r = await fetch("/api/state");
     if (!r.ok) $("fresh").textContent = "last answer from the dispatcher: " + r.status;
-    else if (!busyUser()) { render(await r.json()); showAges(); }
+    else render(await r.json());
   } catch { $("fresh").textContent = "the dispatcher does not answer"; }
 }
 tick();
