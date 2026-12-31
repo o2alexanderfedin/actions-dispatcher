@@ -381,6 +381,21 @@ fn open_dashboard(
     } else {
         WebViewBuilder::new().with_html(offline_page(url))
     };
+    // A link to another site (GitHub) opens in the default browser: the
+    // window shows only the dashboard, and it drops `target="_blank"` links.
+    let home = url.to_string();
+    let builder = builder
+        .with_new_window_req_handler(|link, _| {
+            drop(Command::new("open").arg(&link).status());
+            wry::NewWindowResponse::Deny
+        })
+        .with_navigation_handler(move |link| {
+            let local = link.starts_with(&home) || !link.starts_with("http");
+            if !local {
+                drop(Command::new("open").arg(&link).status());
+            }
+            local
+        });
     if let Ok(web) = builder.build(&window) {
         window.set_focus();
         *dashboard = Some((window, web));
