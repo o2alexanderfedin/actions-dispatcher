@@ -27,4 +27,11 @@ if [ "${DISPATCHER_DIND:-0}" = 1 ]; then
   docker image prune -af --filter until=168h >/dev/null 2>&1 || true
   docker builder prune -f --keep-storage 20GB >/dev/null 2>&1 || true
 fi
+# Start the compile cache server now, with the container's own TMPDIR. sccache
+# starts its server through a socket under TMPDIR, and a job that sets a long
+# TMPDIR makes that path longer than a Unix socket path may be (108 bytes):
+# every compile then runs without the cache. A running server needs no start.
+# It stays until the container ends (no idle timeout).
+sccache=$HOME/.local/share/slicecache/bin/sccache
+[ ! -x "$sccache" ] || SCCACHE_IDLE_TIMEOUT=0 "$sccache" --start-server >/dev/null 2>&1 || true
 exec "$@"
